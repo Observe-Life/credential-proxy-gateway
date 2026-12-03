@@ -17,7 +17,7 @@ RUN set -eux; \
     rm -rf "gh_${GH_VERSION}_linux_${arch}.tar.gz" gh.sum "/tmp/gh_${GH_VERSION}_linux_${arch}"
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10001 --create-home --home-dir /home/ssh-connector sshconnector
 WORKDIR /app
 COPY --from=builder /src/target/release/ssh-connector /usr/local/bin/ssh-connector
