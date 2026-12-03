@@ -100,6 +100,10 @@ body::before {
 .btn-ghost:not(:disabled):hover { background: rgba(154,64,33,.07); border-color: var(--color-border-subtle); }
 .btn-danger { background: #fff; border-color: rgba(186,26,26,.35); color: var(--color-error); }
 .btn-danger:not(:disabled):hover { background: var(--color-error-bg); border-color: var(--color-error); color: var(--color-error); }
+/* 主页卡片预览区：调用注意事项最多显示 5 行，超出截断（全文在编辑弹窗里看） */
+#registry-list .card-notes { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; overflow: hidden; }
+/* hidden 属性兜底：.btn 的 display 会覆盖 UA 样式 [hidden]{display:none}，导致新增模式下删除按钮仍可见（评审 B1） */
+#registry-delete[hidden] { display: none; }
 .btn-sm { min-height: 30px; padding: 5px 10px; font-size: 12px; }
 .btn-full { width: 100%; }
 

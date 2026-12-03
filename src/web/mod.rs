@@ -164,11 +164,17 @@ async fn registry_list(State(st): State<Shared>) -> ApiResult {
 }
 async fn registry_save(State(st): State<Shared>, Json(card): Json<crate::gateway::ServiceCard>) -> ApiResult {
     // 人已在统一登录态下；30 分钟开关只约束智能体写入，网页编辑不再要求它。
+    let id = card.id.clone();
+    let auth = card.auth.clone();
     st.vault.put_service_card_by_human(card).map_err(ApiError::from)?;
+    // 网页写入通道与 MCP 通道（card_register）同样留审计。
+    st.audit.record(crate::audit::AuditLog::entry("card_register_by_human").with_detail(json!({"card":id,"auth":auth})));
     Ok(Json(json!({"ok":true})))
 }
 async fn registry_delete(State(st): State<Shared>, Path(id): Path<String>) -> ApiResult {
     st.vault.remove_service_card_by_human(&id).map_err(ApiError::from)?;
+    // 删除不可逆，网页通道与 MCP 通道（card_remove）同样留审计。
+    st.audit.record(crate::audit::AuditLog::entry("card_remove_by_human").with_detail(json!({"card":id})));
     Ok(Json(json!({"ok":true})))
 }
 

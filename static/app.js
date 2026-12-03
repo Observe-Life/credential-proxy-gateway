@@ -1159,6 +1159,7 @@ function openEditor(item,trigger){
   f.elements.credentials.value='';
   syncCardAuthFields();
   $('registry-editor-title').textContent=item?'编辑服务卡片':'新增服务卡片';
+  $('registry-delete').hidden=!item;$('registry-delete').disabled=false;
   if(item?.credential_fields?.length){
     f.elements.credentials.placeholder='读取中…';
     apiFetch('GET',`/registry/${encodeURIComponent(item.id)}/credential`).then(v=>{
@@ -1178,6 +1179,7 @@ async function loadRegistry(){
     const result=await apiFetch('GET','/registry');
     for(const item of result.services){
       const node=document.createElement('article'),title=document.createElement('h3'),meta=document.createElement('p'),notes=document.createElement('p'),button=document.createElement('button');
+      notes.className='card-notes';
       title.textContent=item.name;
       meta.textContent='服务方网址：'+(((item.addresses||[])[0])||'（未填）')+' ｜ 注入方式：'+(item.auth||'-');
       notes.textContent=item.notes||'（未填写调用注意事项）';
@@ -1192,6 +1194,19 @@ async function loadRegistry(){
 $('registry-form').elements.auth.addEventListener('change',syncCardAuthFields);
 $('registry-close').addEventListener('click',()=>closeEditor(false));
 $('registry-cancel').addEventListener('click',()=>closeEditor(false));
+$('registry-delete').addEventListener('click',async e=>{
+  const f=$('registry-form'),id=f.elements.id.value.trim(),name=f.elements.name.value.trim();
+  if(!id)return;
+  if(!confirm(`确定删除卡片「${name||id}」吗？删除后智能体将无法再调用它，此操作不可撤销。`))return;
+  const b=e.currentTarget,save=f.querySelector('.modal-footer .btn-primary');
+  b.disabled=true;save.disabled=true;
+  try{
+    await apiFetch('DELETE',`/registry/${encodeURIComponent(id)}`);
+    showToast('服务卡片已删除','success');
+    closeEditor(true);await loadRegistry();
+  }catch(err){showToast(describeError(err),'error');}
+  finally{b.disabled=false;save.disabled=false;}
+});
 $('registry-editor').addEventListener('cancel',e=>{e.preventDefault();closeEditor(false);});
 $('registry-new').addEventListener('click',e=>openEditor(null,e.currentTarget));
 $('credential-copy').addEventListener('click',async()=>{
