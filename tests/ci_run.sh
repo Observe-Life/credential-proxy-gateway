@@ -4,7 +4,7 @@
 #
 # 两阶段启动（重要-1 fixture）：一次性导入通道（CREDENTIAL_VAULT_IMPORT_FILE）
 # 只在 vault 已初始化时生效，所以先起服务、经 Web API 初始化 vault、重启后再导入
-# 存量超宽卡（导入路径不走 MCP 注册的宽度校验，用于模拟校验上线前的存量数据）。
+# 一张合法存量卡（导入路径与注册共用统一写入闸，超限/重名会被拒）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -64,18 +64,18 @@ PY
 kill "$DAEMON_PID"; wait "$DAEMON_PID" 2>/dev/null || true
 DAEMON_PID=""
 
-# 第二阶段：写入存量超宽卡导入文件（导入通道不做宽度校验），带 env 重启服务。
+# 第二阶段：写入合法存量卡导入文件（导入通道同样过统一写入闸），带 env 重启服务。
 python3 - > /tmp/ci-legacy-import.json <<'PY'
 import json
 print(json.dumps([{
     "id": "ci-legacy-wide",
-    "name": "超长存量卡名字需要超过四十列的阈值呀" + "X" * 30,
+    "name": "存量导入卡" + "X" * 30,
     "addresses": ["example.invalid"],
     "credentials": {},
     "auth": "none",
     "header_name": "",
     "endpoints": [],
-    "notes": "CI legacy overwide import"
+    "notes": "CI legacy wide import"
 }], ensure_ascii=False))
 PY
 export CREDENTIAL_VAULT_IMPORT_FILE=/tmp/ci-legacy-import.json

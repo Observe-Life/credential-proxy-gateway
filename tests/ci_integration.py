@@ -114,9 +114,14 @@ class Mcp:
     def call(self, name, args):
         env = self.raw("tools/call", {"name": name, "arguments": args})
         if "error" in env:
-            return {"_error": env["error"]}
+            # JSON-RPC error 只留给协议层错误（请求帧畸形/未知 method）。
+            return {"_rpc_error": env["error"]}
+        result = env.get("result", {})
+        if result.get("isError"):
+            text = "\n".join(c.get("text", "") for c in result.get("content", []))
+            return {"_is_error": True, "_text": text, "_result": result}
         try:
-            data = json.loads(env["result"]["content"][0]["text"])
+            data = json.loads(result["content"][0]["text"])
         except Exception:
             return env.get("result", env)
         # CredentialResponse 序列化后是 {"result": <载荷>}，解掉这一层包装。
@@ -141,7 +146,25 @@ def fixture_card(cid="ci-fixture", name="CI Fixture Card", **extra):
 
 
 def err_msg(r):
-    return r.get("_error", {}).get("message", "") if isinstance(r, dict) else ""
+    """业务错走 isError 工具结果（正文首行 [code]），协议错才是 JSON-RPC error。"""
+    if not isinstance(r, dict):
+        return ""
+    if "_is_error" in r:
+        return r.get("_text", "")
+    if "_rpc_error" in r:
+        return r["_rpc_error"].get("message", "")
+    return ""
+
+
+def assert_tool_error(r, code, *fragments):
+    """任务书整改项二：业务错必须是 result+isError、非 JSON-RPC error、首行带错误码。"""
+    assert isinstance(r, dict) and r.get("_is_error") is True, f"expected isError tool result, got {r}"
+    assert "_rpc_error" not in r, f"business error must not be a JSON-RPC error: {r}"
+    text = r.get("_text", "")
+    assert text.startswith(f"[{code}]"), f"first line must start with [{code}]: {text[:200]}"
+    for frag in fragments:
+        assert frag in text, f"missing {frag!r} in error text: {text[:400]}"
+    return text
 
 
 def eaw_width(text):
@@ -197,7 +220,7 @@ CAPABILITY_LINES = [
 ]
 
 LEGACY_ID = "ci-legacy-wide"
-LEGACY_NAME = "超长存量卡名字需要超过四十列的阈值呀" + "X" * 30  # 66 列 > 40
+LEGACY_NAME = "存量导入卡" + "X" * 30  # 恰 40 列（导入闸允许的上限，用于验证名单不截断）
 
 
 # --- 用例 ---
@@ -232,12 +255,11 @@ def t_tools_list_whitelist():
         for marker in RETIRED_SCHEMA_FIELD_MARKERS:
             assert marker not in schema_text, \
                 f"resident tool {t['name']} schema carries retired field marker {marker}"
-    # gateway_invoke 参数形状尺：顶层 properties 恰为 {tool, params}，tool 为 string，
-    # params 白名单死锁（第四轮评审重要-1 收口）：schema 只允许 true / {} /
-    # {"type":"object"} 三种形态、无其他任何键（description/default 等元数据键也算他键，
-    # 均判红）。若将来有人把 params 换成带 alias/host/path/argv 字段的嵌套结构
-    # （schemars 1.x 渲染成 $ref）、标量（type:string 等）、元组（prefixItems），或给
-    # 字段重新加文档注释/#[serde(default)]（渲染出 description/default），本断言即红。
+    # gateway_invoke 参数形状尺：顶层 properties 恰为 {tool, params}，tool 为 string；
+    # params 必须是对象形 schema（任务书 2026-12-26 修订后白名单）：只允许
+    # {"type":"object"} 或 {"type":"object","additionalProperties":<任意>}；键集合
+    # 超出 {type, additionalProperties}（出现 properties/required/enum/$ref/description/
+    # default 等）或退回裸布尔 true 即判红。
     gi_schema = next(t for t in tools if t["name"] == "gateway_invoke").get("inputSchema", {})
     gi_props = gi_schema.get("properties", {})
     assert set(gi_props) == {"tool", "params"}, \
@@ -245,14 +267,21 @@ def t_tools_list_whitelist():
     assert isinstance(gi_props.get("tool"), dict) and gi_props["tool"].get("type") == "string", \
         f"gateway_invoke.tool must be a string: {gi_props.get('tool')!r}"
     params_schema = gi_props.get("params")
-    assert params_schema is True or params_schema == {} or params_schema == {"type": "object"}, \
-        (f"gateway_invoke.params must be exactly true, {{}} or {{'type': 'object'}} "
-         f"(free-object whitelist, any other key or constraint is red): {params_schema!r}")
+    assert isinstance(params_schema, dict), \
+        f"gateway_invoke.params must be an object schema (bare bool crashes Hermes): {params_schema!r}"
+    assert set(params_schema) in ({"type"}, {"type", "additionalProperties"}), \
+        (f"gateway_invoke.params keys must be subset of {{type, additionalProperties}} "
+         f"(properties/required/enum/$ref/description/default all red): {params_schema!r}")
+    assert params_schema.get("type") == "object", \
+        f"gateway_invoke.params.type must be object: {params_schema!r}"
 
 
 def t_invoke_host_list_empty():
-    """改动 1：gateway_invoke 分发 host_list 正常返回（fixture 空库）。"""
+    """改动 1：gateway_invoke 分发 host_list 正常返回（fixture 空库）；
+    任务书整改项一：params 对象形后 {} 与 {"probe":1} 都必须照旧正常分发。"""
     r = MCP.call("gateway_invoke", {"tool": "host_list", "params": {}})
+    assert r == {"hosts": []}, r
+    r = MCP.call("gateway_invoke", {"tool": "host_list", "params": {"probe": 1}})
     assert r == {"hosts": []}, r
 
 
@@ -291,7 +320,7 @@ def t_card_guide_hit():
     assert "proxy_configured" in hit, hit
     # 用 id 当钥匙必须查不到：名单/描述给的是卡名，钥匙必须一致
     miss = MCP.call("card_guide", {"card": "ci-guide"})
-    assert "卡片不存在：'ci-guide'" in err_msg(miss), miss
+    assert_tool_error(miss, "card_not_found", "卡片不存在：'ci-guide'", "当前名单：")
 
 
 def t_card_guide_builtin_ssh_sftp_session():
@@ -380,9 +409,7 @@ def t_old_name_direct_call_rejected():
     for name, family in [("exec", "ssh"), ("host_list", "ssh"),
                          ("session_open", "session"), ("sftp_get", "sftp")]:
         r = MCP.call(name, {})
-        msg = err_msg(r)
-        assert msg, f"{name} must be rejected, got: {r}"
-        assert "该工具已收进 gateway_invoke" in msg, f"{name}: {msg[:300]}"
+        msg = assert_tool_error(r, "tool_retired", "该工具已收进 gateway_invoke")
         assert 'card_guide("ssh"/"sftp"/"session")' in msg, f"{name}: {msg[:300]}"
         assert f"## {name}" in msg, f"{name} receipt must attach family manual: {msg[:300]}"
         for tool in GUIDE_FAMILIES[family]:
@@ -393,9 +420,7 @@ def t_invoke_unknown_tool():
     """改动 1 + 第二轮评审重要-1：gateway_invoke 未知 tool 名报错附三族目录、
     当前名单（卡行+能力行）并提示先查 card_guide。"""
     r = MCP.call("gateway_invoke", {"tool": "exec2", "params": {}})
-    msg = err_msg(r)
-    assert msg, f"expected failure, got: {r}"
-    assert "不认识工具名：'exec2'" in msg, msg[:300]
+    msg = assert_tool_error(r, "unknown_tool", "不认识工具名：'exec2'")
     for marker in ["host_list", "session_open", "sftp_list", "card_guide"]:
         assert marker in msg, f"directory missing {marker}: {msg[:300]}"
     # 当前名单段：此前注册过的卡名与尾部能力行都要出现（评审重要-1）
@@ -418,8 +443,7 @@ def t_invoke_missing_tool_field_two_part():
     失败，handler 拿不到 tool 名）同样两段兜底——第一段框架原错误，第二段
     三族目录+当前名单（设计 3.4）。"""
     r = MCP.call("gateway_invoke", {"params": {}})
-    msg = err_msg(r)
-    assert msg, f"expected failure, got: {r}"
+    msg = assert_tool_error(r, "invalid_params")
     # 第二段：三族目录 + 当前名单
     for marker in ["host_list", "session_open", "sftp_list", "card_guide"]:
         assert marker in msg, f"directory missing {marker}: {msg[:300]}"
@@ -441,9 +465,7 @@ def t_invoke_missing_params_two_part():
     """改动 1 + 设计 3.4：gateway_invoke 参数不合法回执两段化——
     第一段原错误可定位，第二段附该工具所在族手册相关部分。"""
     r = MCP.call("gateway_invoke", {"tool": "exec", "params": {}})
-    msg = err_msg(r)
-    assert msg, f"expected failure, got: {r}"
-    assert "gateway_invoke 参数不合法（tool=exec）" in msg, msg[:300]
+    msg = assert_tool_error(r, "invalid_params", "gateway_invoke 参数不合法（tool=exec）")
     assert "## exec" in msg, f"second part must attach manual section: {msg[:300]}"
     assert msg.index("gateway_invoke 参数不合法") < msg.index("## exec"), \
         "first part must precede the manual section"
@@ -471,13 +493,9 @@ def t_guides_keep_full_original_text():
 def t_width_limits_reject():
     """item 6：名/summary 超宽拒绝并回报列数；边界值（恰好 40/60 列）放行。"""
     r = MCP.call("gateway_register_card", fixture_card("ci-wide-name", "这" * 21))
-    msg = err_msg(r)
-    assert msg, r
-    assert "40" in msg and "42" in msg, f"reject message must state limit and actual: {msg}"
+    assert_tool_error(r, "bad_request", "40", "42")
     r = MCP.call("gateway_register_card", fixture_card("ci-wide-sum", "宽卡", summary="长" * 31))
-    msg = err_msg(r)
-    assert msg, r
-    assert "60" in msg and "62" in msg, f"reject message must state limit and actual: {msg}"
+    assert_tool_error(r, "bad_request", "60", "62")
     # 边界放行：恰好 40 列名 / 60 列 summary
     r = MCP.call("gateway_register_card", fixture_card("ci-edge-name", "这" * 20))
     assert r.get("ok") is True, r
@@ -486,27 +504,29 @@ def t_width_limits_reject():
     assert r.get("ok") is True, r
 
 
-def t_legacy_overlong_truncated_in_roster_stored_intact():
-    """item 6 + 重要-1：存量超宽卡（经导入通道写入、绕过注册校验）：
-    名单截断显示（带省略号 ≤40 列），存储原值不动（card_guide 按原名命中全文）。"""
+def t_roster_full_name_no_truncation_import_ok():
+    """任务书 3.2：名单显示端取消截断（roster_line 直接全名）；合法 40 列名经
+    导入通道可写入并原样显示（超限改注册即拒，见宽度用例与 Rust 单测）。"""
     cards = MCP.call("gateway_list_cards", {})
     by_id = {c["id"]: c for c in cards.get("cards", [])}
     card = by_id.get(LEGACY_ID)
     assert card is not None, f"legacy import card missing: {sorted(by_id)}"
     line = card["line"]
-    assert line.endswith("…"), f"truncated roster line must end with ellipsis: {line!r}"
-    assert line[:-1] != LEGACY_NAME and LEGACY_NAME.startswith(line[:-1]), \
-        "shown part must be a prefix of the stored original"
-    assert eaw_width(line) <= 40, f"shown line exceeds 40 cols: {eaw_width(line)} ({line!r})"
-    # 存储原值不动：按原卡名（名单截断前的原文）查 guide，命中且 name 为原长原文
+    assert line == LEGACY_NAME, f"roster line must be the full name, no truncation: {line!r}"
+    assert not line.endswith("…"), f"truncation must be gone: {line!r}"
+    assert eaw_width(line) == 40, f"legacy import width: {eaw_width(line)}"
     guide = MCP.call("card_guide", {"card": LEGACY_NAME})
     assert guide.get("id") == LEGACY_ID, guide
     assert guide.get("name") == LEGACY_NAME, guide
-    # 常驻名单：gateway_request description 出现截断行、不出现完整原名
     tools = MCP.list_tools()
     desc = next(t["description"] for t in tools if t["name"] == "gateway_request")
-    assert line in desc, "truncated roster line missing from gateway_request description"
-    assert LEGACY_NAME not in desc, "full legacy name must not leak into roster"
+    assert LEGACY_NAME in desc, "full legacy name must appear in gateway_request roster"
+    # 新注册恰 40 列名也原样全名显示
+    r = MCP.call("gateway_register_card", fixture_card("ci-roster-40", "名" * 20))
+    assert r.get("ok") is True, r
+    cards = MCP.call("gateway_list_cards", {})
+    by_id = {c["id"]: c for c in cards.get("cards", [])}
+    assert by_id["ci-roster-40"]["line"] == "名" * 20, by_id["ci-roster-40"]
 
 
 def t_card_call_failure_two_part_receipt():
@@ -586,13 +606,15 @@ def t_card_call_failure_two_part_receipt():
 
 
 def t_host_error_mentions_hash_hint():
-    """item7 既有条款 + 改动 1：经 gateway_invoke 触发的 no host with id 报错仍附
-    不透明哈希提示，且回执两段（第二段附 ssh 族手册相关部分）。"""
+    """任务书 3.3/3.6 + 整改项二：经 gateway_invoke 触发的假主机错走 isError 通道，
+    首行 [host_not_found]，提示可填主机标签或哈希并附当前主机名单，第二段附手册节。"""
     r = MCP.call("gateway_invoke",
                  {"tool": "host_connect", "params": {"host_id": "deadbeefdeadbeef"}})
-    msg = err_msg(r)
-    assert "host_id 必须是 host_list 返回的不透明哈希" in msg, msg[:300]
-    assert "## host_connect" in msg, f"second part must attach manual section: {msg[:300]}"
+    msg = assert_tool_error(r, "host_not_found",
+                            "host_id 可填主机标签或 host_list 返回的哈希",
+                            "当前主机名单",
+                            "## host_connect")
+    assert "deadbeefdeadbeef" in msg, msg[:400]
 
 
 def _base_desc(desc):
@@ -665,6 +687,186 @@ def t_decoupling_invariance_200_cards():
           f"(~{len(roster) // 2}tokens 粗估) tools/list-total={total_bytes}B")
 
 
+def t_iserror_business_error_channels():
+    """任务书整改项二：业务错全部走 MCP 结果 isError:true（不是 JSON-RPC error），
+    首行带 [错误码]，正文保留原错误+说明书/名单。"""
+    # 假卡名：card_guide 与三调用入口都走 isError 且附当前完整名单
+    r = MCP.call("card_guide", {"card": "没有这张卡"})
+    assert_tool_error(r, "card_not_found", "卡片不存在：'没有这张卡'", "当前名单：",
+                      "能力键：", "CI Fixture Card", "重试")
+    for tool, args in [
+        ("gateway_request", {"card_id": "没有这张卡", "method": "GET", "url": "https://x.invalid/"}),
+        ("gateway_run", {"card_id": "没有这张卡", "argv": ["true"]}),
+        ("gateway_call_mcp", {"card_id": "没有这张卡", "tool_name": "x"}),
+    ]:
+        r = MCP.call(tool, args)
+        assert_tool_error(r, "card_not_found", "卡片不存在：'没有这张卡'",
+                          "当前名单：", "CI Fixture Card")
+    # 白名单拒：卡片调用失败两段回执（原错误 + 该卡 guide 全文）原样进 isError 正文
+    r = MCP.call("gateway_register_card",
+                 fixture_card("ci-iserr", "报错通道（卡）", notes="iserr notes marker"))
+    assert r.get("ok") is True, r
+    r = MCP.call("gateway_request", {"card_id": "报错通道（卡）", "method": "GET",
+                                     "url": "https://blocked.invalid/x"})
+    assert_tool_error(r, "bad_request",
+                      "目标主机 blocked.invalid 不在这张卡片的允许地址里",
+                      "—— 该卡片的完整说明（card_guide 查询参数 card=\"ci-iserr\"）——",
+                      "iserr notes marker")
+    # 假主机：isError + 标签或哈希提示 + 当前主机名单 + 族手册节
+    r = MCP.call("gateway_invoke",
+                 {"tool": "host_connect", "params": {"host_id": "deadbeefdeadbeef"}})
+    assert_tool_error(r, "host_not_found", "host_id 可填主机标签或 host_list 返回的哈希",
+                      "当前主机名单", "## host_connect")
+
+
+def t_protocol_frame_error_stays_jsonrpc():
+    """任务书整改项二：协议层错（未知 method）仍走 JSON-RPC error 应答，不归 isError。"""
+    env = MCP.raw("no/such_method", {})
+    assert "error" in env, f"expected JSON-RPC error for unknown method: {env}"
+    assert "result" not in env, f"unknown method must not become a tool result: {env}"
+    assert env["error"].get("code") in (-32601, -32600), env
+
+
+def t_card_key_lookup_by_name_all_three_entries():
+    """任务书 3.1/3.2/3.4：gateway_request/run/call_mcp 的 card_id 按名称找卡；
+    带空格+全角括号名原样命中、归一化（半角括号）变体命中、标识兜底仍通。"""
+    class H(BaseHTTPRequestHandler):
+        def _send(self, status, payload):
+            body = json.dumps(payload).encode() if payload is not None else b""
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def do_GET(self):
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            req = json.loads(self.rfile.read(n) or b"{}")
+            method = req.get("method")
+            if method == "notifications/initialized":
+                self._send(202, None)
+                return
+            if method == "tools/call":
+                result = {"content": [{"type": "text", "text": "pong"}]}
+            else:
+                result = {"protocolVersion": "2024-11-05", "capabilities": {},
+                          "serverInfo": {"name": "fake", "version": "1"}}
+            self._send(200, {"jsonrpc": "2.0", "id": req.get("id"), "result": result})
+
+        def do_DELETE(self):
+            self._send(200, {})
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        name = "带 空格（全角）卡"
+        r = MCP.call("gateway_register_card", fixture_card(
+            "ci-name-key", name, addresses=[f"http://127.0.0.1:{port}"],
+            notes="ci name key notes"))
+        assert r.get("ok") is True, r
+        # gateway_request 按名（空 url 走卡片 endpoint）
+        r = MCP.call("gateway_request", {"card_id": name, "method": "GET", "url": ""})
+        assert r.get("status") == 200 and r.get("body") == "ok", r
+        # gateway_run 按名
+        r = MCP.call("gateway_run", {"card_id": name, "argv": ["true"], "cwd": "/tmp"})
+        assert r.get("exit_code") == 0, r
+        # gateway_call_mcp 按名（假 MCP 端点握手并返回 pong）
+        r = MCP.call("gateway_call_mcp", {"card_id": name, "tool_name": "ping", "arguments": {}})
+        assert r.get("content", [{}])[0].get("text") == "pong", r
+        # 归一化变体（半角括号）按名命中
+        r = MCP.call("gateway_run", {"card_id": "带 空格(全角)卡", "argv": ["true"], "cwd": "/tmp"})
+        assert r.get("exit_code") == 0, r
+        # 历史标识兜底仍可用（不宣传）
+        r = MCP.call("gateway_run", {"card_id": "ci-name-key", "argv": ["true"], "cwd": "/tmp"})
+        assert r.get("exit_code") == 0, r
+    finally:
+        srv.shutdown()
+
+
+def t_name_gate_unique_rejects_and_import_no_bypass():
+    """任务书 3.2/3.4：名称注册闸全库唯一（归一后相同的全半角双胞胎拒注并写明
+    撞车卡片标识），MCP 注册、网页通道与 import.json 同过闸；空名/首尾空白/危险字符、
+    超 40 列注册即拒（不再名单截断显示）。"""
+    r = MCP.call("gateway_register_card", fixture_card("ci-dup-a", "豆包搜索（国内版）"))
+    assert r.get("ok") is True, r
+    # 全半角变体（归一后相同）拒注，写明撞车卡片 id
+    r = MCP.call("gateway_register_card", fixture_card("ci-dup-b", "豆包搜索(国内版)"))
+    assert_tool_error(r, "bad_request", "重名", "ci-dup-a", "拒绝写入")
+    # 网页通道同口径拒（人已过统一登录校验；不要求管理开关）
+    web = http("/api/registry", fixture_card("ci-dup-web", "豆包搜索(国内版)"), method="PUT")
+    assert web.get("code") == "bad_request" and "ci-dup-a" in web.get("message", ""), web
+    # 带空格名（存量形态）可注册且名单原样显示
+    r = MCP.call("gateway_register_card", fixture_card("ci-space", "Gitee 码云"))
+    assert r.get("ok") is True, r
+    cards = MCP.call("gateway_list_cards", {})
+    by_id = {c["id"]: c for c in cards.get("cards", [])}
+    assert by_id["ci-space"]["line"] == "Gitee 码云", by_id["ci-space"]
+    # 同名再注拒
+    r = MCP.call("gateway_register_card", fixture_card("ci-space2", "Gitee 码云"))
+    assert_tool_error(r, "bad_request", "重名", "ci-space")
+    # 空名/首尾空白/危险字符/控制符拒
+    for i, bad_name in enumerate(["", " 前导", "尾随 ", "a/b", "a\\b", "a|b", "a｜b",
+                                  'a"b', "a'b", "a\u0000b"]):
+        r = MCP.call("gateway_register_card", fixture_card(f"ci-bad-{i}", bad_name))
+        assert_tool_error(r, "bad_request", "服务商名")
+    # 超 40 列注册即拒（回报当前列数）
+    r = MCP.call("gateway_register_card", fixture_card("ci-too-wide", "这" * 21))
+    assert_tool_error(r, "bad_request", "40", "42")
+    # 内置手册键保留：名为 ssh 的卡注册即拒
+    r = MCP.call("gateway_register_card", fixture_card("ci-key-ssh", "ssh"))
+    assert_tool_error(r, "bad_request", "ssh")
+    # import.json 不得绕过：CI 导入通道写入的存量卡名同样受闸（见 vault 单测）；
+    # 这里验证导入的 40 列合法卡已入库且与注册卡撞名时注册被拒。
+    r = MCP.call("gateway_register_card", fixture_card("ci-legacy-clash", LEGACY_NAME))
+    assert_tool_error(r, "bad_request", "重名", LEGACY_ID)
+
+
+def t_host_label_gate_lookup_and_hash_fallback():
+    """任务书 3.3/3.4/3.6：主机标签同闸（全半角重名拒注并写明撞车主机 id）；
+    host_id 先按标签（原文与归一化变体均命中）、哈希兜底；假主机错附当前主机名单。"""
+    def add_host(alias, host="192.0.2.10"):
+        return MCP.call("gateway_invoke", {"tool": "host_add", "params": {
+            "alias": alias, "host": host, "user": "root",
+            "auth": {"type": "password", "password": "x"}}})
+
+    r = add_host("CI 主机（全角）")
+    assert r.get("host_id"), r
+    hid = r["host_id"]
+    # 全半角变体标签撞名拒注（复用归一化同口径）
+    r = add_host("CI 主机(全角)", "192.0.2.11")
+    assert_tool_error(r, "bad_request", "重名", hid, "CI 主机（全角）")
+    # 空/首尾空白/危险字符/超宽标签拒
+    for bad in ["", " 前导", "尾随 ", "坏/标签", "坏|标签", "标" * 21]:
+        r = add_host(bad, "192.0.2.12")
+        assert_tool_error(r, "bad_request", "主机标签")
+    # host_id 按标签命中
+    r = MCP.call("gateway_invoke", {"tool": "host_disconnect", "params": {"host_id": "CI 主机（全角）"}})
+    assert r.get("status") == "disconnected", r
+    # 归一化变体按标签命中
+    r = MCP.call("gateway_invoke", {"tool": "host_disconnect", "params": {"host_id": "CI 主机(全角)"}})
+    assert r.get("status") == "disconnected", r
+    # 哈希兜底命中
+    r = MCP.call("gateway_invoke", {"tool": "host_disconnect", "params": {"host_id": hid}})
+    assert r.get("status") == "disconnected", r
+    # 假标签：isError + 当前主机名单（标签（哈希）行）+ 族手册节
+    r = MCP.call("gateway_invoke", {"tool": "host_disconnect", "params": {"host_id": "不存在的主机"}})
+    assert_tool_error(r, "host_not_found", "当前主机名单",
+                      f"CI 主机（全角）（{hid}）", "## host_disconnect")
+
+
 def main():
     global MCP
     MCP = Mcp()
@@ -686,9 +888,14 @@ def main():
         ("重要1 invoke 缺 tool 字段两段兜底", t_invoke_missing_tool_field_two_part),
         ("item5 手册含全量描述原文（golden）", t_guides_keep_full_original_text),
         ("item6 宽度超限拒绝与边界放行", t_width_limits_reject),
-        ("item6 存量超宽截断显示与存储不动", t_legacy_overlong_truncated_in_roster_stored_intact),
+        ("item6+任务书3.2 名单全名不截断与合法导入", t_roster_full_name_no_truncation_import_ok),
         ("item7 卡片调用失败两段回执", t_card_call_failure_two_part_receipt),
-        ("item7+改动1 invoke 假 id 附哈希提示", t_host_error_mentions_hash_hint),
+        ("item7+任务书3.3/3.6 invoke 假主机 isError+名单", t_host_error_mentions_hash_hint),
+        ("整改项二 isError 业务错通道", t_iserror_business_error_channels),
+        ("整改项二 协议层错仍 JSON-RPC error", t_protocol_frame_error_stays_jsonrpc),
+        ("整改项三 三入口按名调用与归一化/标识兜底", t_card_key_lookup_by_name_all_three_entries),
+        ("整改项三 名称闸唯一/字符集/网页通道", t_name_gate_unique_rejects_and_import_no_bypass),
+        ("整改项三 主机标签闸+标签命中+哈希兜底", t_host_label_gate_lookup_and_hash_fallback),
         ("M2 200 卡解耦不变性与满载名单实测", t_decoupling_invariance_200_cards),
     ]:
         check(name, fn)
