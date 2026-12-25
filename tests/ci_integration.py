@@ -219,7 +219,8 @@ def t_tools_list_whitelist():
     """M1（任务书改动 2/5）：tools/list 只含白名单 8 项薄入口；
     23 项远程操作名任何一项出现在清单即判不过；常驻各项 schema 不得含
     远程族退场字段名（M1 形状尺，第二轮评审重要-2）；gateway_invoke 的
-    params 必须是自由对象（第三轮评审重要-2，整改清单第 3 条收尾）。"""
+    params 必须是自由对象（第三轮评审重要-2，整改清单第 3 条收尾；第四轮
+    评审重要-1 指出黑名单对 $ref/标量渲染无牙，改为正向白名单死锁）。"""
     tools = MCP.list_tools()
     names = {t["name"] for t in tools}
     assert names == RESIDENT_TOOLS, \
@@ -232,21 +233,21 @@ def t_tools_list_whitelist():
             assert marker not in schema_text, \
                 f"resident tool {t['name']} schema carries retired field marker {marker}"
     # gateway_invoke 参数形状尺：顶层 properties 恰为 {tool, params}，tool 为 string，
-    # params 无任何嵌套约束（自由对象）。若将来有人把 params 换成带 alias/host/path/
-    # argv 等字段的嵌套结构（这些不在退场标记清单里），本断言即红。
+    # params 白名单死锁（第四轮评审重要-1 收口）：schema 只允许 true / {} /
+    # {"type":"object"} 三种形态、无其他任何键（description/default 等元数据键也算他键，
+    # 均判红）。若将来有人把 params 换成带 alias/host/path/argv 字段的嵌套结构
+    # （schemars 1.x 渲染成 $ref）、标量（type:string 等）、元组（prefixItems），或给
+    # 字段重新加文档注释/#[serde(default)]（渲染出 description/default），本断言即红。
     gi_schema = next(t for t in tools if t["name"] == "gateway_invoke").get("inputSchema", {})
     gi_props = gi_schema.get("properties", {})
     assert set(gi_props) == {"tool", "params"}, \
         f"gateway_invoke top-level properties must be exactly {{tool, params}}: {sorted(gi_props)}"
     assert isinstance(gi_props.get("tool"), dict) and gi_props["tool"].get("type") == "string", \
         f"gateway_invoke.tool must be a string: {gi_props.get('tool')!r}"
-    params_schema = gi_props.get("params", {})
-    if isinstance(params_schema, dict):
-        # serde_json::Value 的 schemars 输出可能是空对象；空对象即自由对象，直接通过。
-        nested = [k for k in ("properties", "required", "items", "enum", "pattern",
-                              "minProperties", "maxProperties", "oneOf", "anyOf", "allOf")
-                  if k in params_schema]
-        assert not nested, f"gateway_invoke.params must be a free object, found constraints {nested}: {params_schema}"
+    params_schema = gi_props.get("params")
+    assert params_schema is True or params_schema == {} or params_schema == {"type": "object"}, \
+        (f"gateway_invoke.params must be exactly true, {{}} or {{'type': 'object'}} "
+         f"(free-object whitelist, any other key or constraint is red): {params_schema!r}")
 
 
 def t_invoke_host_list_empty():

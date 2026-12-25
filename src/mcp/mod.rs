@@ -690,8 +690,11 @@ pub struct GatewayRun {
 pub struct GatewayInvokeRequest {
     /// 远程操作工具名（host_*/session_*/sftp_*/exec 等 23 项）。先 card_guide("ssh"/"sftp"/"session") 查手册再填。
     pub tool: String,
-    /// 该工具的参数对象，字段以手册为准；网关侧按原 handler 做完整校验。
-    #[serde(default)]
+    // 自由对象（设计 3.5）：schema 由 tests/ci_integration.py M1 白名单死锁为
+    // true/{}/{"type":"object"} 三形态、无其他任何键。此处禁加文档注释（/// 会
+    // 渲染成 description 键）、禁加 #[serde(default)]（会渲染成 default 键），
+    // 也禁换成带字段的 typed struct（渲染成 $ref）——任一都会使 M1 白名单即红。
+    // 因此 params 必填：漏传时走框架拒参，由 call_tool 兜底产出两段回执。
     pub params: Value,
 }
 
