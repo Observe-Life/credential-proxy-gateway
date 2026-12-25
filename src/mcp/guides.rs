@@ -28,8 +28,59 @@ pub const SFTP_PUT_BASE64_DESC: &str = "Write a small remote file over SFTP from
 pub const SFTP_DOWNLOAD_FILE_DESC: &str = "Atomically download a remote file over SFTP to a local path without putting content in MCP context. local_path must be under /tmp or the daemon's current project. The transfer streams in configurable chunks to a same-directory .part file, creates missing local parents by default, fsyncs, verifies size and SHA-256 by default, then commits without exposing a partial destination. overwrite defaults to false. Returns bytes, sha256, and verified. Prefer this for large binaries, archives, APKs, installers, images, and exact-byte transfers.";
 pub const SFTP_UPLOAD_FILE_DESC: &str = "Atomically upload a local file over SFTP without putting content in MCP parameters. local_path must be under /tmp or the daemon's current project. The transfer streams in configurable chunks to a same-directory remote .part file, creates missing remote parents by default, verifies remote size and SHA-256 by default, then renames into place. overwrite defaults to false and uses a rollback backup when replacing. Failed transfers remove temporary files. Returns bytes, sha256, and verified. Prefer this for large binaries, archives, APKs, installers, images, and exact-byte transfers.";
 
+/// 手册首部统一导流句（设计 3.3，任务书改动 4）：正文 23 条原文一字不动，只在此处加这句。
+pub const MANUAL_HEAD_NOTE: &str = "本族工具不在清单中，一律经 gateway_invoke{tool, params} 执行。";
+
+/// 23 项远程操作工具的（名字，族键，描述原文）总表——v2 根案的单一事实源：
+/// 退场集合、gateway_invoke 分发报错、旧名拒调指路都从这里取，禁止另立名单。
+pub const TOOL_FAMILY_DESC: [(&str, &str, &str); 23] = [
+    ("host_list", "ssh", HOST_LIST_DESC),
+    ("host_add", "ssh", HOST_ADD_DESC),
+    ("host_update", "ssh", HOST_UPDATE_DESC),
+    ("host_remove", "ssh", HOST_REMOVE_DESC),
+    ("host_connect", "ssh", HOST_CONNECT_DESC),
+    ("host_disconnect", "ssh", HOST_DISCONNECT_DESC),
+    ("exec", "ssh", EXEC_DESC),
+    ("session_open", "session", SESSION_OPEN_DESC),
+    ("session_open_root", "session", SESSION_OPEN_ROOT_DESC),
+    ("session_list", "session", SESSION_LIST_DESC),
+    ("session_send_text", "session", SESSION_SEND_TEXT_DESC),
+    ("session_send_key", "session", SESSION_SEND_KEY_DESC),
+    ("session_screen", "session", SESSION_SCREEN_DESC),
+    ("session_read", "session", SESSION_READ_DESC),
+    ("session_resize", "session", SESSION_RESIZE_DESC),
+    ("session_close", "session", SESSION_CLOSE_DESC),
+    ("sftp_list", "sftp", SFTP_LIST_DESC),
+    ("sftp_get", "sftp", SFTP_GET_DESC),
+    ("sftp_get_base64", "sftp", SFTP_GET_BASE64_DESC),
+    ("sftp_put", "sftp", SFTP_PUT_DESC),
+    ("sftp_put_base64", "sftp", SFTP_PUT_BASE64_DESC),
+    ("sftp_download_file", "sftp", SFTP_DOWNLOAD_FILE_DESC),
+    ("sftp_upload_file", "sftp", SFTP_UPLOAD_FILE_DESC),
+];
+
+/// tool 名 →（族键，描述原文）；不认识的名字返回 None。
+pub fn tool_entry(tool: &str) -> Option<(&'static str, &'static str)> {
+    TOOL_FAMILY_DESC
+        .iter()
+        .find(|(name, _, _)| *name == tool)
+        .map(|(_, family, desc)| (*family, *desc))
+}
+
+/// 族键 → 该族完整手册文本；不认识的族键返回 None。
+pub fn family_manual(family: &str) -> Option<String> {
+    match family {
+        "ssh" => Some(ssh_manual()),
+        "session" => Some(session_manual()),
+        "sftp" => Some(sftp_manual()),
+        _ => None,
+    }
+}
+
 pub fn ssh_manual() -> String {
-    let head = "SSH 工具族使用手册（瘦身前完整原文，逐条迁移）\n\n".to_string();
+    let head = format!(
+        "SSH 工具族使用手册（原 23 项远程操作描述原文，逐字迁移）\n\n{MANUAL_HEAD_NOTE}\n\n"
+    );
     let s0 = format!("## host_list\n\n{}\n\n", HOST_LIST_DESC);
     let s1 = format!("## host_add\n\n{}\n\n", HOST_ADD_DESC);
     let s2 = format!("## host_update\n\n{}\n\n", HOST_UPDATE_DESC);
@@ -40,7 +91,9 @@ pub fn ssh_manual() -> String {
     format!("{head}{s0}{s1}{s2}{s3}{s4}{s5}{s6}")
 }
 pub fn session_manual() -> String {
-    let head = "SESSION 工具族使用手册（瘦身前完整原文，逐条迁移）\n\n".to_string();
+    let head = format!(
+        "SESSION 工具族使用手册（原 23 项远程操作描述原文，逐字迁移）\n\n{MANUAL_HEAD_NOTE}\n\n"
+    );
     let s0 = format!("## session_open\n\n{}\n\n", SESSION_OPEN_DESC);
     let s1 = format!("## session_open_root\n\n{}\n\n", SESSION_OPEN_ROOT_DESC);
     let s2 = format!("## session_list\n\n{}\n\n", SESSION_LIST_DESC);
@@ -53,7 +106,9 @@ pub fn session_manual() -> String {
     format!("{head}{s0}{s1}{s2}{s3}{s4}{s5}{s6}{s7}{s8}")
 }
 pub fn sftp_manual() -> String {
-    let head = "SFTP 工具族使用手册（瘦身前完整原文，逐条迁移）\n\n".to_string();
+    let head = format!(
+        "SFTP 工具族使用手册（原 23 项远程操作描述原文，逐字迁移）\n\n{MANUAL_HEAD_NOTE}\n\n"
+    );
     let s0 = format!("## sftp_list\n\n{}\n\n", SFTP_LIST_DESC);
     let s1 = format!("## sftp_get\n\n{}\n\n", SFTP_GET_DESC);
     let s2 = format!("## sftp_get_base64\n\n{}\n\n", SFTP_GET_BASE64_DESC);
