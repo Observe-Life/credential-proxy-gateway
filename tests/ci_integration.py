@@ -218,7 +218,8 @@ def t_vault_and_grant():
 def t_tools_list_whitelist():
     """M1（任务书改动 2/5）：tools/list 只含白名单 8 项薄入口；
     23 项远程操作名任何一项出现在清单即判不过；常驻各项 schema 不得含
-    远程族退场字段名（M1 形状尺，第二轮评审重要-2）。"""
+    远程族退场字段名（M1 形状尺，第二轮评审重要-2）；gateway_invoke 的
+    params 必须是自由对象（第三轮评审重要-2，整改清单第 3 条收尾）。"""
     tools = MCP.list_tools()
     names = {t["name"] for t in tools}
     assert names == RESIDENT_TOOLS, \
@@ -230,6 +231,22 @@ def t_tools_list_whitelist():
         for marker in RETIRED_SCHEMA_FIELD_MARKERS:
             assert marker not in schema_text, \
                 f"resident tool {t['name']} schema carries retired field marker {marker}"
+    # gateway_invoke 参数形状尺：顶层 properties 恰为 {tool, params}，tool 为 string，
+    # params 无任何嵌套约束（自由对象）。若将来有人把 params 换成带 alias/host/path/
+    # argv 等字段的嵌套结构（这些不在退场标记清单里），本断言即红。
+    gi_schema = next(t for t in tools if t["name"] == "gateway_invoke").get("inputSchema", {})
+    gi_props = gi_schema.get("properties", {})
+    assert set(gi_props) == {"tool", "params"}, \
+        f"gateway_invoke top-level properties must be exactly {{tool, params}}: {sorted(gi_props)}"
+    assert isinstance(gi_props.get("tool"), dict) and gi_props["tool"].get("type") == "string", \
+        f"gateway_invoke.tool must be a string: {gi_props.get('tool')!r}"
+    params_schema = gi_props.get("params", {})
+    if isinstance(params_schema, dict):
+        # serde_json::Value 的 schemars 输出可能是空对象；空对象即自由对象，直接通过。
+        nested = [k for k in ("properties", "required", "items", "enum", "pattern",
+                              "minProperties", "maxProperties", "oneOf", "anyOf", "allOf")
+                  if k in params_schema]
+        assert not nested, f"gateway_invoke.params must be a free object, found constraints {nested}: {params_schema}"
 
 
 def t_invoke_host_list_empty():
@@ -387,6 +404,12 @@ def t_invoke_unknown_tool():
     # 两段结构：三族目录在前、当前名单在后
     assert msg.index("host_list") < msg.index(ROSTER_HEADER), \
         "directory must precede the roster"
+    # 第三轮评审重要-1：unknown_tool_error 回执自带目录+名单各一份，兜底不得再包一层
+    assert msg.count("可执行范围只有远程操作族 23 项") == 1, \
+        f"directory duplicated: {msg[:300]}"
+    assert msg.count(ROSTER_HEADER) == 1, f"roster duplicated: {msg[:300]}"
+    assert "—— gateway_invoke 用法 ——" not in msg, \
+        f"fallback must not wrap handler-returned errors: {msg[:300]}"
 
 
 def t_invoke_missing_tool_field_two_part():
@@ -406,6 +429,11 @@ def t_invoke_missing_tool_field_two_part():
     # 两段结构：框架原错误为第一段（分隔符之前非空），目录名单为第二段
     sep = msg.find("—— gateway_invoke 用法 ——")
     assert sep > 0, f"framework error must be kept as the first part: {msg[:300]}"
+    # 第三轮评审重要-1：兜底段恰好一份，目录与名单各只出现一次（不重复追加）
+    assert msg.count("—— gateway_invoke 用法 ——") == 1, msg[:300]
+    assert msg.count("可执行范围只有远程操作族 23 项") == 1, \
+        f"directory duplicated: {msg[:300]}"
+    assert msg.count(ROSTER_HEADER) == 1, f"roster duplicated: {msg[:300]}"
 
 
 def t_invoke_missing_params_two_part():
@@ -418,6 +446,13 @@ def t_invoke_missing_params_two_part():
     assert "## exec" in msg, f"second part must attach manual section: {msg[:300]}"
     assert msg.index("gateway_invoke 参数不合法") < msg.index("## exec"), \
         "first part must precede the manual section"
+    # 第三轮评审重要-1：handler 自身返回的 invalid_params（dispatch 参数形状错）不被
+    # 兜底再包一层——回执保持「原错误+族手册」两段，无用法目录、无名单。
+    assert "—— gateway_invoke 用法 ——" not in msg, \
+        f"fallback must not wrap handler-returned errors: {msg[:300]}"
+    assert "可执行范围只有远程操作族 23 项" not in msg, \
+        f"directory must not be appended to handler errors: {msg[:300]}"
+    assert ROSTER_HEADER not in msg, f"roster must not be appended to handler errors: {msg[:300]}"
 
 
 def t_guides_keep_full_original_text():
@@ -559,6 +594,18 @@ def t_host_error_mentions_hash_hint():
     assert "## host_connect" in msg, f"second part must attach manual section: {msg[:300]}"
 
 
+def _base_desc(desc):
+    """gateway_request 描述截到名单头部（ROSTER_HEADER）之前的基础描述段。
+
+    M2 解耦不变性用例的「基础描述逐字不变」以此为准（第三轮评审阻断-1 修法）：
+    roster_text 把能力三行固定追加在所有卡行之后，list_tools 又把整份名单追加到
+    基础描述尾部，注册新卡后新卡行必然插在旧名单与能力行之间——整份旧描述做
+    前缀比较恒为假，语义正确的截断点是 ROSTER_HEADER 之前。"""
+    i = desc.find(ROSTER_HEADER)
+    assert i >= 0, f"description missing roster header: {desc[:200]!r}"
+    return desc[:i]
+
+
 def t_decoupling_invariance_200_cards():
     """M2（用户 2026-12-26 拍板机制尺，v1 字节尺全部作废）：批量建 200 张卡
     （名与 summary 用满限额、中英两批）后，tools/list 工具集合与各项形状一字不变，
@@ -581,12 +628,14 @@ def t_decoupling_invariance_200_cards():
     for b in before:
         a = next(t for t in after if t["name"] == b["name"])
         if b["name"] == "gateway_request":
-            # ② 只有名单行增长：a 的描述必须是 b 描述的原样前缀（基础描述一字不变），
-            # 且键集合不变、a 不得多出新字段——第二轮评审重要-3 补前缀不变断言。
+            # ② 只有名单行增长：a 的基础描述（截到名单头部 ROSTER_HEADER 之前）必须
+            # 与 b 逐字相同，且键集合不变、a 不得多出新字段——第二轮评审重要-3 补
+            # 前缀不变断言；第三轮评审阻断-1 修法：截断点收窄到名单头部之前
+            # （整份旧描述含旧名单+尾部能力三行，新卡行必插在中间，整份前缀恒假）。
             a_desc = a.get("description", "")
             b_desc = b.get("description", "")
             assert a_desc != b_desc, "roster must grow"
-            assert a_desc.startswith(b_desc), \
+            assert _base_desc(a_desc) == _base_desc(b_desc), \
                 "gateway_request base description must be unchanged (only the roster tail may grow)"
             assert set(a.keys()) == set(b.keys()), \
                 f"gateway_request key set changed: {set(a.keys()) ^ set(b.keys())}"

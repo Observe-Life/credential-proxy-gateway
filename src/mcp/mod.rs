@@ -1343,6 +1343,17 @@ impl ServerHandler for McpServer {
                     // 第二轮评审重要-1：gateway_invoke 框架层拒参（漏传 tool 字段、tool
                     // 非字符串等，rmcp 反序列化在进 handler 前失败）同样两段兜底——
                     // 第一段原错误，第二段三族目录+当前名单（设计 3.4）。
+                    // 第三轮评审重要-1：兜底收窄到「框架层拒参」本身。rmcp 把 handler 的
+                    // Err 原样上抛（router/tool.rs），handler 正常返回的 invalid_params
+                    // （未知 tool 的 unknown_tool_error、invoke_dispatch 参数形状错）与本
+                    // 框架拒参在 call_tool 里不可区分；前者回执已自带目录+名单或族手册，
+                    // 再包一层会让目录和整份名单各出现两遍、200 卡满载时每次手滑多注入
+                    // 10KB 级名单。故按 rmcp 固定前缀 "failed to deserialize parameters:"
+                    // 识别框架拒参（pinned rev 0263064，handler/server/tool.rs:190 唯一
+                    // 产出点；本仓库 handler 错误消息均不以该前缀开头）。
+                    if !e.message.starts_with("failed to deserialize parameters:") {
+                        return Err(e);
+                    }
                     let msg = format!(
                         "{}\n\n—— gateway_invoke 用法 ——\n{}\n当前名单（第一级披露，卡行与能力行）：\n{}",
                         e.message,
