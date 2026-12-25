@@ -95,7 +95,9 @@ def main():
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
-            "params": {"name": "host_list", "arguments": {}},
+            # v2 根案：远程操作族已收进 gateway_invoke，旧名直调会被拒并指路
+            "params": {"name": "gateway_invoke",
+                       "arguments": {"tool": "host_list", "params": {}}},
         },
         {
             "Accept": "application/json, text/event-stream",
@@ -104,7 +106,7 @@ def main():
     )
     call_result = mcp_data_line(text)
     tool_text = call_result["result"]["content"][0]["text"]
-    assert parse_json(tool_text) == {"hosts": []}
+    assert parse_json(tool_text) == {"result": {"hosts": []}}
 
     print("local Web API + MCP-over-HTTP smoke: ok")
 

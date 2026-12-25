@@ -163,6 +163,11 @@ SSH_FAMILY_TOOLS = [
     "sftp_put", "sftp_put_base64", "sftp_download_file", "sftp_upload_file",
 ]
 
+RESIDENT_TOOLS = {
+    "card_guide", "gateway_invoke", "gateway_list_cards", "gateway_register_card",
+    "gateway_remove_card", "gateway_request", "gateway_run", "gateway_call_mcp",
+}
+
 GUIDE_FAMILIES = {
     "ssh": ["host_list", "host_add", "host_update", "host_remove", "host_connect",
             "host_disconnect", "exec"],
@@ -173,7 +178,13 @@ GUIDE_FAMILIES = {
              "sftp_download_file", "sftp_upload_file"],
 }
 
-ROSTER_HEADER = "以下是本机凭证库全部服务商。要用任何一家，先调 card_guide 拿该卡说明再调。"
+# 设计 3.2 文案（任务书改动 2）：头部含"能力"字样 + 尾部三行固定能力项
+ROSTER_HEADER = "以下是本机凭证库全部服务商与能力。要用任何一家/任何能力，先调 card_guide 查其说明，再按说明调用。"
+CAPABILITY_LINES = [
+    "远程服务器·连接与命令｜连上服务器跑一次性命令，先查手册 card_guide(\"ssh\")",
+    "远程服务器·交互会话｜开持久终端/自动成 root，先查手册 card_guide(\"session\")",
+    "远程服务器·文件传输｜上传下载远端文件，先查手册 card_guide(\"sftp\")",
+]
 
 LEGACY_ID = "ci-legacy-wide"
 LEGACY_NAME = "超长存量卡名字需要超过四十列的阈值呀" + "X" * 30  # 66 列 > 40
@@ -194,17 +205,20 @@ def t_vault_and_grant():
     assert grant.get("enabled") is True, grant
 
 
-def t_tools_list_shape():
+def t_tools_list_whitelist():
+    """M1（任务书改动 2/5）：tools/list 只含白名单 8 项薄入口；
+    23 项远程操作名任何一项出现在清单即判不过。"""
     tools = MCP.list_tools()
     names = {t["name"] for t in tools}
-    for expected in ["gateway_list_cards", "gateway_request", "gateway_run",
-                     "gateway_register_card", "gateway_remove_card", "host_list", "exec",
-                     "card_guide"]:
-        assert expected in names, f"missing tool {expected}"
+    assert names == RESIDENT_TOOLS, \
+        f"resident set must be exactly the 8-item whitelist: diff={names ^ RESIDENT_TOOLS}"
+    for name in SSH_FAMILY_TOOLS:
+        assert name not in names, f"retired tool {name} must not be listed"
 
 
-def t_host_list_empty():
-    r = MCP.call("host_list", {})
+def t_invoke_host_list_empty():
+    """改动 1：gateway_invoke 分发 host_list 正常返回（fixture 空库）。"""
+    r = MCP.call("gateway_invoke", {"tool": "host_list", "params": {}})
     assert r == {"hosts": []}, r
 
 
@@ -247,12 +261,16 @@ def t_card_guide_hit():
 
 
 def t_card_guide_builtin_ssh_sftp_session():
-    """item 2：内置三份工具族手册存在且含对应族条目。"""
+    """item 2 + 改动 4：内置三份工具族手册存在、含对应族条目、首部带 gateway_invoke 导流句。"""
     for key, marker in [("ssh", "## host_add"), ("sftp", "## sftp_download_file"),
                         ("session", "## session_open")]:
         r = MCP.call("card_guide", {"card": key})
         guide = r.get("guide", "") if isinstance(r, dict) else ""
         assert marker in guide, f"{key} manual missing {marker}: {str(r)[:200]}"
+        # 导流句必须在正文首部（首个条目之前），且不挤掉任何条目原文
+        note = "本族工具不在清单中，一律经 gateway_invoke{tool, params} 执行。"
+        assert note in guide, f"{key} manual missing redirect note: {str(guide)[:200]}"
+        assert guide.index(note) < guide.index("\n## "), f"{key} redirect note must sit in the head"
 
 
 def t_card_guide_miss_lists_roster():
@@ -286,10 +304,13 @@ def t_list_cards_roster_shape():
 
 
 def t_roster_in_gateway_request_description():
-    """item 4：常驻名单动态拼装进 gateway_request description 尾部（自建卡验证）。"""
+    """item 4 + 改动 2：常驻名单动态拼装进 gateway_request description 尾部——
+    头部含"能力"字样、自建卡验证动态拼装、尾部固定三行能力项。"""
     tools = MCP.list_tools()
     desc = next(t["description"] for t in tools if t["name"] == "gateway_request")
     assert ROSTER_HEADER in desc, desc[-300:]
+    for line in CAPABILITY_LINES:
+        assert line in desc, f"capability line missing from roster tail: {line}"
     # 改卡生效链：注册新卡后，重新 tools/list 立即出现新行（现读数据库）
     r = MCP.call("gateway_register_card",
                  fixture_card("ci-roster-probe", "名单探针卡", summary="验证动态拼装"))
@@ -297,24 +318,49 @@ def t_roster_in_gateway_request_description():
     tools2 = MCP.list_tools()
     desc2 = next(t["description"] for t in tools2 if t["name"] == "gateway_request")
     assert "名单探针卡｜验证动态拼装" in desc2, desc2[-400:]
+    # 新卡行插在能力三行之前（能力行固定在名单尾部）
+    assert desc2.index("名单探针卡") < desc2.index(CAPABILITY_LINES[0]), desc2[-500:]
 
 
-def t_ssh_descriptions_slimmed():
-    """item 5：SSH 族描述瘦身（比瘦身前原文短）且末尾统一指向 card_guide。
-    ≤200 列的精确口径由 Rust 单测 ssh_family_descriptions_within_200_cols 用
-    unicode-width 断言，Python 不再做近似计量。"""
-    baseline = load_baseline()
-    tools = {t["name"]: t for t in MCP.list_tools()}
-    for name in SSH_FAMILY_TOOLS:
-        assert name in tools, f"missing tool {name}"
-        desc = tools[name].get("description") or ""
-        assert "完整手册先调 card_guide" in desc, f"{name} missing guide pointer: {desc}"
-        assert len(desc) < len(baseline[name]), \
-            f"{name} description not slimmed: {len(desc)} >= {len(baseline[name])}"
+def t_old_name_direct_call_rejected():
+    """改动 3：23 项旧名直调一律被拒，回执含指路文案与对应族手册全文（复用两段机制）。"""
+    for name, family in [("exec", "ssh"), ("host_list", "ssh"),
+                         ("session_open", "session"), ("sftp_get", "sftp")]:
+        r = MCP.call(name, {})
+        msg = err_msg(r)
+        assert msg, f"{name} must be rejected, got: {r}"
+        assert "该工具已收进 gateway_invoke" in msg, f"{name}: {msg[:300]}"
+        assert 'card_guide("ssh"/"sftp"/"session")' in msg, f"{name}: {msg[:300]}"
+        assert f"## {name}" in msg, f"{name} receipt must attach family manual: {msg[:300]}"
+        for tool in GUIDE_FAMILIES[family]:
+            assert f"## {tool}" in msg, f"{name} receipt must carry the full {family} manual"
+
+
+def t_invoke_unknown_tool():
+    """改动 1：gateway_invoke 未知 tool 名报错附三族目录并提示先查 card_guide。"""
+    r = MCP.call("gateway_invoke", {"tool": "exec2", "params": {}})
+    msg = err_msg(r)
+    assert msg, f"expected failure, got: {r}"
+    assert "不认识工具名：'exec2'" in msg, msg[:300]
+    for marker in ["host_list", "session_open", "sftp_list", "card_guide"]:
+        assert marker in msg, f"directory missing {marker}: {msg[:300]}"
+
+
+def t_invoke_missing_params_two_part():
+    """改动 1 + 设计 3.4：gateway_invoke 参数不合法回执两段化——
+    第一段原错误可定位，第二段附该工具所在族手册相关部分。"""
+    r = MCP.call("gateway_invoke", {"tool": "exec", "params": {}})
+    msg = err_msg(r)
+    assert msg, f"expected failure, got: {r}"
+    assert "gateway_invoke 参数不合法（tool=exec）" in msg, msg[:300]
+    assert "## exec" in msg, f"second part must attach manual section: {msg[:300]}"
+    assert msg.index("gateway_invoke 参数不合法") < msg.index("## exec"), \
+        "first part must precede the manual section"
 
 
 def t_guides_keep_full_original_text():
-    """item 5：23 条瘦身前描述原文全量进内置手册（golden 基线逐条对照，防漂移）。"""
+    """item 5：23 条瘦身前描述原文全量进内置手册（golden 基线逐条对照，防漂移）。
+    导流句在手册首部、条目段之外，天然不参与本比对（任务书改动 4）。"""
     baseline = load_baseline()
     for key, tools in GUIDE_FAMILIES.items():
         r = MCP.call("card_guide", {"card": key})
@@ -442,35 +488,62 @@ def t_card_call_failure_two_part_receipt():
 
 
 def t_host_error_mentions_hash_hint():
-    """item 7：no host with id 类错误附不透明哈希提示。"""
-    r = MCP.call("host_connect", {"host_id": "deadbeefdeadbeef"})
+    """item7 既有条款 + 改动 1：经 gateway_invoke 触发的 no host with id 报错仍附
+    不透明哈希提示，且回执两段（第二段附 ssh 族手册相关部分）。"""
+    r = MCP.call("gateway_invoke",
+                 {"tool": "host_connect", "params": {"host_id": "deadbeefdeadbeef"}})
     msg = err_msg(r)
-    assert "host_id 必须是 host_list 返回的不透明哈希" in msg, msg
+    assert "host_id 必须是 host_list 返回的不透明哈希" in msg, msg[:300]
+    assert "## host_connect" in msg, f"second part must attach manual section: {msg[:300]}"
 
 
-def t_register_card_docs_summary_and_size():
-    """item8 + 阻断-3 新验收尺（用户 2026-12-26 拍板，≤8KB 旧尺作废）：
-    ① 工具数 ≤40；② tools/list 全量序列化 ≤30KB；③ 全部工具 description 文本合计
-    ≤6500 字节（只抽 description 字段拼接算字节）；④ 名单行 name ≤40 列、
-    summary ≤60 列封顶。实测字节数打印进 CI 输出供报告引用。"""
-    tools = MCP.list_tools()
-    reg = next(t for t in tools if t["name"] == "gateway_register_card")
-    assert "summary" in reg["description"], reg["description"]
-    # ① 工具数上限
-    assert len(tools) <= 40, f"too many tools: {len(tools)} > 40"
-    # ② 全量序列化 ≤30KB；③ description 合计 ≤6500B
-    total = len(json.dumps(tools, ensure_ascii=False).encode("utf-8"))
-    desc_total = sum(len((t.get("description") or "").encode("utf-8")) for t in tools)
-    print(f"  [size] tools={len(tools)} tools/list={total}B descriptions={desc_total}B")
-    assert total <= 30 * 1024, f"tools/list too big: {total} bytes (limit 30KB)"
-    assert desc_total <= 6500, f"descriptions total {desc_total}B > 6500B"
-    # ④ 名单行封顶：name 截 40 列、summary 截 60 列（含存量超宽卡的截断显示行）
+def t_decoupling_invariance_200_cards():
+    """M2（用户 2026-12-26 拍板机制尺，v1 字节尺全部作废）：批量建 200 张卡
+    （名与 summary 用满限额、中英两批）后，tools/list 工具集合与各项形状一字不变，
+    只有 gateway_request 说明尾部的名单行增长。满载名单字节/估算 token 只实测记录
+    打进 CI 输出，不设门槛。"""
+    before = MCP.list_tools()
+    # 中英两批各 100 张：名/summary 按限额写满（名 ≤40 列、summary 恰 60 列），id 唯一
+    for i in range(100):
+        r = MCP.call("gateway_register_card",
+                     fixture_card(f"ci-load-zh-{i:03d}", f"满载卡{i:03d}", summary="长" * 30))
+        assert r.get("ok") is True, (i, r)
+    for i in range(100):
+        r = MCP.call("gateway_register_card",
+                     fixture_card(f"ci-load-en-{i:03d}", f"Load Card {i:03d}", summary="x" * 60))
+        assert r.get("ok") is True, (i, r)
+    after = MCP.list_tools()
+    # ① 工具集合一字不变
+    assert {t["name"] for t in before} == {t["name"] for t in after}, \
+        f"tool set changed: {[t['name'] for t in after]}"
+    for b in before:
+        a = next(t for t in after if t["name"] == b["name"])
+        if b["name"] == "gateway_request":
+            # ② 只有名单行增长；工具对象其余字段（inputSchema、name 等）不变
+            assert a.get("description") != b.get("description"), "roster must grow"
+            for field in b:
+                if field != "description":
+                    assert a.get(field) == b.get(field), f"gateway_request field {field} changed"
+        else:
+            assert a == b, f"tool {b['name']} shape changed after 200-card load"
+    desc = next(t["description"] for t in after if t["name"] == "gateway_request")
+    assert "满载卡000｜" + "长" * 30 in desc, "CJK load card line missing from roster"
+    assert "Load Card 001｜" + "x" * 60 in desc, "ASCII load card line missing from roster"
+    for line in CAPABILITY_LINES:
+        assert line in desc, "capability lines must survive the 200-card load"
+    # ③ 名单行封顶复核（name ≤40 列、summary ≤60 列，含截断显示）
     cards = MCP.call("gateway_list_cards", {})
     for c in cards.get("cards", []):
         name_part, _, sum_part = c["line"].partition("｜")
         assert eaw_width(name_part) <= 40, f"name part too wide: {c['line']!r}"
         if sum_part:
             assert eaw_width(sum_part) <= 60, f"summary part too wide: {c['line']!r}"
+    # ④ 记录性实测（不设门槛）：满载名单字节与估算 token
+    roster = desc[desc.index(ROSTER_HEADER):]
+    roster_bytes = len(roster.encode("utf-8"))
+    total_bytes = len(json.dumps(after, ensure_ascii=False).encode("utf-8"))
+    print(f"  [size][M2] tools={len(after)} full-roster={roster_bytes}B"
+          f"(~{len(roster) // 2}tokens 粗估) tools/list-total={total_bytes}B")
 
 
 def main():
@@ -478,22 +551,24 @@ def main():
     MCP = Mcp()
     for name, fn in [
         ("vault 初始化与管理授权", t_vault_and_grant),
-        ("tools/list 工具面齐全", t_tools_list_shape),
-        ("host_list 空库返回", t_host_list_empty),
+        ("M1 tools/list 白名单 8 项", t_tools_list_whitelist),
+        ("改动1 gateway_invoke host_list 空库", t_invoke_host_list_empty),
         ("注册卡片并列出", t_register_and_list_cards),
         ("item1 卡片 summary 字段", t_card_summary_field),
         ("item2 card_guide 卡名精确命中", t_card_guide_hit),
-        ("item2 内置工具族手册", t_card_guide_builtin_ssh_sftp_session),
+        ("item2+改动4 内置工具族手册带导流句", t_card_guide_builtin_ssh_sftp_session),
         ("item2 查无此卡附卡名名单", t_card_guide_miss_lists_roster),
         ("item3 list_cards 名单形态", t_list_cards_roster_shape),
-        ("item4 常驻名单动态拼装", t_roster_in_gateway_request_description),
-        ("item5 SSH 描述瘦身", t_ssh_descriptions_slimmed),
+        ("item4+改动2 常驻名单动态拼装与能力三行", t_roster_in_gateway_request_description),
+        ("改动3 旧名直调被拒附族手册", t_old_name_direct_call_rejected),
+        ("改动1 invoke 未知 tool 附三族目录", t_invoke_unknown_tool),
+        ("改动1 invoke 缺参两段回执", t_invoke_missing_params_two_part),
         ("item5 手册含全量描述原文（golden）", t_guides_keep_full_original_text),
         ("item6 宽度超限拒绝与边界放行", t_width_limits_reject),
         ("item6 存量超宽截断显示与存储不动", t_legacy_overlong_truncated_in_roster_stored_intact),
         ("item7 卡片调用失败两段回执", t_card_call_failure_two_part_receipt),
-        ("item7 host 假 id 附哈希提示", t_host_error_mentions_hash_hint),
-        ("item8 注册说明含 summary 与 tools/list 体积", t_register_card_docs_summary_and_size),
+        ("item7+改动1 invoke 假 id 附哈希提示", t_host_error_mentions_hash_hint),
+        ("M2 200 卡解耦不变性与满载名单实测", t_decoupling_invariance_200_cards),
     ]:
         check(name, fn)
 
