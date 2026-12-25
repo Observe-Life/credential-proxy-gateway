@@ -951,7 +951,7 @@ mod tests {
             text: String,
             cols: usize,
         }
-        let raw = include_str!("../../tests/width_samples.json");
+        let raw = include_str!("../tests/width_samples.json");
         let samples: Vec<Sample> =
             serde_json::from_str(raw).expect("tests/width_samples.json parse failed");
         assert!(samples.len() >= 20, "sample list unexpectedly small");

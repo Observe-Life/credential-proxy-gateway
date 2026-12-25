@@ -1633,7 +1633,7 @@ mod tests {
             "nonsense",
             "CI Fixture Card｜测试摘要\n远程服务器·连接与命令｜连上服务器跑一次性命令，先查手册 card_guide(\"ssh\")",
         );
-        assert!(e.message.contains("不认识工具名：'nonsense'"), e.message);
+        assert!(e.message.contains("不认识工具名：'nonsense'"), "{}", e.message);
         for marker in ["host_list", "session_open", "sftp_list", "card_guide", "gateway_invoke"] {
             assert!(e.message.contains(marker), "directory missing {marker}: {}", e.message);
         }
