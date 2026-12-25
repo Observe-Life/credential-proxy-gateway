@@ -70,7 +70,7 @@
 |---|---|---|
 | 卡片调用 | `gateway_request`、`gateway_run`、`gateway_call_mcp`、`gateway_list_cards`、`gateway_register_card`、`gateway_remove_card`（list_cards 返回全量卡片对象） | 六个保留；`gateway_list_cards` 返回体改为名单（与 description 名单同构，另含 id）；新增 `card_guide` |
 | SSH 主机 | `host_*` 6 个、`session_*` 7 个、`sftp_*` 6 个、`exec`，其中 host_add 等描述千字级 | 工具与 schema 原样保留；描述各压至 200 列以内，细节全文移入 `card_guide("ssh"/"sftp"/"session")`；工具描述末尾统一一句「完整手册先调 card_guide」 |
-| 合计 | 29 个工具、24.5KB | 约 24 个工具、目标 ≤8KB（验收尺之一） |
+| 合计 | 29 个工具、24.5KB | 30 个工具（29+card_guide）。体积验收尺已按用户 2026-12-26 拍板修订：原「目标 ≤8KB」作废——该尺与「工具与 schema 原样保留」自相矛盾（host_add+host_update 两个工具整包即 ≈9.5KB），改为四条新尺：工具数 ≤40、`tools/list` 全量序列化 ≤30KB、全部工具描述文本合计 ≤6500 字节、名单行每卡 name 截 40 列+summary 截 60 列封顶。详见「五、验收标准」第 1 条 |
 
 ### 3.6 数据模型与管理页
 
@@ -91,7 +91,7 @@
 
 全部在隔离 fixture 库上执行，不碰生产卡片数据（遵循仓库 AGENTS.md 验证纪律）。
 
-1. `tools/list` 全量序列化 ≤8KB（对照改造前 24.5KB）。
+1. `tools/list` 验收尺（用户 2026-12-26 拍板修订：原「全量序列化 ≤8KB」与 3.5「工具与 schema 原样保留」自相矛盾，8KB 尺作废，改此四条）：① 工具数 ≤40；② `tools/list` 全量序列化 ≤30KB（对照改造前 24.5KB，实测值写进报告）；③ 全部工具描述文本合计 ≤6500 字节（改造前 8205 字节，从 `tools/list` 返回值里只抽 description 字段拼接算字节）；④ 名单行每卡 name 截 40 列、summary 截 60 列封顶（现有实现已满足，用例断言）。
 2. fixture 建 200 张测试卡（名与 summary 均用满限额，中英各半两批），实测 description 注入 token 落在「服务商名单」一节的预算区间内，并逐客户端实测长 description 不被截断（OpenMausBot、Hermes 各验一轮，见未定事项）。
 3. OpenMausBot 实挂验收：连接网关后模型工具列表直接可见 `exec`、`card_guide`（观察直铺清单，不出现 directory 化/搜索目录提示）；`gateway_list_cards` 返回体为名单而非全量卡片。
 4. 行为用例逐条通过：按卡名查 `card_guide` 返回原文与库内一字不差；假 card_id 报错附全名单；假 host_id 报错附哈希提示；卡片调用失败回执第二段自动复讲该卡全文；新增卡 summary 超 60 列被拒；存量超长名在名单中截断显示但存储原值不动。
