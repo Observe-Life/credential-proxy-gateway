@@ -65,6 +65,9 @@ pub struct Endpoint {
 pub struct ServiceCard {
     pub id: String,
     pub name: String,
+    /// 一行用途：服务商名单里跟在名字后面展示（≤60 列，见宽度校验）。留空则只显示名字。
+    #[serde(default)]
+    pub summary: String,
     /// 允许的地址。填主机名；`*.example.com` 只匹配一层子域。
     #[serde(default)]
     pub addresses: Vec<String>,
@@ -98,6 +101,7 @@ impl ServiceCard {
         json!({
             "id": self.id,
             "name": self.name,
+            "summary": self.summary,
             "addresses": self.addresses,
             "endpoint": self.endpoint(),
             "auth": self.auth,
@@ -900,6 +904,7 @@ mod tests {
         ServiceCard {
             id: "mineru".into(),
             name: "MinerU".into(),
+            summary: String::new(),
             addresses: vec!["mineru.net".into()],
             credentials: BTreeMap::from([("KEY".to_string(), "sk-secret-value".to_string())]),
             auth: "bearer".into(),
@@ -909,6 +914,16 @@ mod tests {
             timeout: None,
         }
     }
+    #[test]
+    fn summary_defaults_empty_for_legacy_blobs() {
+        // 存量卡片密文里没有 summary 字段：反序列化必须默认空串，零迁移。
+        let legacy: ServiceCard = serde_json::from_str(r#"{"id":"a","name":"A"}"#).unwrap();
+        assert_eq!(legacy.summary, "");
+        let with_summary: ServiceCard =
+            serde_json::from_str(r#"{"id":"a","name":"A","summary":"一行用途"}"#).unwrap();
+        assert_eq!(with_summary.summary, "一行用途");
+    }
+
     #[test]
     fn shell_syntax_hint_points_to_raw() {
         assert!(shell_syntax_hint("gh --version | head -1").is_some());
