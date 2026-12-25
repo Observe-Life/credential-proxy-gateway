@@ -26,6 +26,34 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// 一切长度限制的计量口径：显示宽度（列）。全角计 2 列、半角计 1 列，
+/// 算法与 Rust `unicode-width` 一致；模糊宽度字符计 1 列、emoji 计 2 列。
+pub fn display_width(s: &str) -> usize {
+    UnicodeWidthStr::width(s)
+}
+
+/// 名单拼接时的截断：超限时按列截断并加省略号（省略号计 1 列），
+/// 保证总列数不超上限。只用于显示，存储原值不动。
+pub fn truncate_to_cols(s: &str, max_cols: usize) -> String {
+    if UnicodeWidthStr::width(s) <= max_cols {
+        return s.to_string();
+    }
+    let budget = max_cols.saturating_sub(1); // 给省略号留 1 列
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + cw > budget {
+            break;
+        }
+        used += cw;
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
 
 /// 短于这个长度的凭据不做替换，否则会把正文里的普通词误伤。
 const MIN_SCRUB_LEN: usize = 4;
@@ -914,6 +942,30 @@ mod tests {
             timeout: None,
         }
     }
+    #[test]
+    fn width_accounting_reference_samples() {
+        // 宽度计量对账用例（与前端 JS、CI Python 侧同口径，同一混合样本）：
+        // 全角 2 列、半角 1 列、模糊宽度 1 列、emoji 2 列。
+        assert_eq!(display_width("abc"), 3);
+        assert_eq!(display_width("三个汉字"), 8);
+        assert_eq!(display_width("混a合b测c试d"), 12);
+        assert_eq!(display_width("±°"), 2); // 模糊宽度字符按 1 列
+        assert_eq!(display_width("😀"), 2); // emoji 按 2 列
+        assert_eq!(display_width("名字Xy123"), 11);
+    }
+
+    #[test]
+    fn truncation_keeps_original_value_displayed_shortened() {
+        // 截断加省略号后不超列数上限；存储语义由调用方保证（只截显示）。
+        let long = format!("超长存量卡名字需要超过四十列的阈值呀{}", "X".repeat(30));
+        assert!(display_width(&long) > 40);
+        let shown = truncate_to_cols(&long, 40);
+        assert!(display_width(&shown) <= 40);
+        assert!(shown.ends_with('…'));
+        assert!(shown.starts_with("超长存量"));
+        assert_eq!(truncate_to_cols("abc", 10), "abc"); // 不超限原样返回
+    }
+
     #[test]
     fn summary_defaults_empty_for_legacy_blobs() {
         // 存量卡片密文里没有 summary 字段：反序列化必须默认空串，零迁移。
