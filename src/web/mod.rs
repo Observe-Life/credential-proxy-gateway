@@ -163,6 +163,21 @@ async fn registry_list(State(st): State<Shared>) -> ApiResult {
     Ok(Json(json!({"services":st.vault.service_cards().map_err(ApiError::from)?})))
 }
 async fn registry_save(State(st): State<Shared>, Json(card): Json<crate::gateway::ServiceCard>) -> ApiResult {
+    // 宽度校验与 MCP 通道同口径：新增/编辑超限拒绝并回报当前列数。
+    let name_cols = crate::gateway::display_width(&card.name);
+    if name_cols > 40 {
+        return Err(ApiError(ConnectorError::new(
+            ErrorCode::BadRequest,
+            format!("服务商名超过 40 列显示宽度（当前 {name_cols} 列），拒绝写入"),
+        )));
+    }
+    let sum_cols = crate::gateway::display_width(&card.summary);
+    if sum_cols > 60 {
+        return Err(ApiError(ConnectorError::new(
+            ErrorCode::BadRequest,
+            format!("summary 超过 60 列显示宽度（当前 {sum_cols} 列），拒绝写入"),
+        )));
+    }
     // 人已在统一登录态下；30 分钟开关只约束智能体写入，网页编辑不再要求它。
     let id = card.id.clone();
     let auth = card.auth.clone();

@@ -79,7 +79,8 @@
           <form id="registry-form" class="registry-form">
             <div class="modal-body">
               <div class="field-group"><label for="rf-id">标识 <span class="required" aria-hidden="true">*</span></label><input id="rf-id" name="id" required placeholder="例如 mineru" /></div>
-              <div class="field-group"><label for="rf-name">名称 <span class="required" aria-hidden="true">*</span></label><input id="rf-name" name="name" required placeholder="例如 MinerU 文档解析" /></div>
+              <div class="field-group"><label for="rf-name">名称 <span class="required" aria-hidden="true">*</span></label><input id="rf-name" name="name" required placeholder="例如 MinerU 文档解析" /><span class="hint" id="rf-name-cols"></span></div>
+              <div class="field-group"><label for="rf-summary">一行用途 <span class="hint">（可选，≤60 列，名单里跟在名字后面展示）</span></label><input id="rf-summary" name="summary" placeholder="例如 文档解析云端 API" /><span class="hint" id="rf-summary-cols"></span></div>
               <div class="field-group"><label for="rf-addresses">服务方网址</label><input id="rf-addresses" name="addresses" placeholder="https://mcp.tikhub.io/wechat/mcp" /><span class="hint">调用时自动取用，登记一次即可，智能体不用再拼。也可以只填主机名或 *.example.com；本地命令类可留空。</span></div>
               <div class="field-group"><label for="rf-auth">注入方式 <span class="required" aria-hidden="true">*</span></label><select id="rf-auth" name="auth"><option value="bearer">Authorization: Bearer（最常见）</option><option value="header">自定义请求头</option><option value="basic">Authorization: Basic</option><option value="query">网址参数</option><option value="none">不注入</option></select><span class="hint" id="auth-hint"></span></div>
               <div class="field-group" id="rf-header-group" style="display:none"><label for="rf-header-name">请求头名</label><input id="rf-header-name" name="header_name" placeholder="例如 X-API-Key" /></div>

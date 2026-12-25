@@ -1141,6 +1141,32 @@ setInterval(refreshGrant,10000);
 let editorSnapshot='',editorTrigger=null;
 function editorState(){return JSON.stringify(Object.fromEntries(new FormData($('registry-form'))));}
 function splitLines(v){return (v||'').split('\n').map(s=>s.trim()).filter(Boolean);}
+// 显示宽度计量：全角 2 列、半角 1 列、模糊宽度 1 列、emoji 2 列，与 Rust unicode-width 同口径。
+// 对账样本（应与 src/gateway.rs width_accounting_reference_samples 一致）：abc=3，三个汉字=8，
+// 混a合b测c试d=12，±°=2，😀=2，名字Xy123=11。
+function isWideCp(cp){
+  return (cp>=0x1100&&cp<=0x115F)||(cp>=0x2E80&&cp<=0x303E)||(cp>=0x3041&&cp<=0x33FF)
+    ||(cp>=0x3400&&cp<=0x4DBF)||(cp>=0x4E00&&cp<=0x9FFF)||(cp>=0xA000&&cp<=0xA4CF)
+    ||(cp>=0xAC00&&cp<=0xD7A3)||(cp>=0xF900&&cp<=0xFAFF)||(cp>=0xFE30&&cp<=0xFE4F)
+    ||(cp>=0xFF00&&cp<=0xFF60)||(cp>=0xFFE0&&cp<=0xFFE6)||(cp>=0x1F300&&cp<=0x1FAFF)
+    ||(cp>=0x20000&&cp<=0x3FFFD);
+}
+function dispWidth(s){
+  let w=0;
+  for(const ch of String(s)){
+    const cp=ch.codePointAt(0);
+    w+=isWideCp(cp)?2:1;
+  }
+  return w;
+}
+function syncCardWidthHints(){
+  const f=$('registry-form');
+  const n=dispWidth(f.elements.name.value), s=dispWidth(f.elements.summary.value);
+  $('rf-name-cols').textContent='当前 '+n+' 列 / 上限 40';
+  $('rf-summary-cols').textContent='当前 '+s+' 列 / 上限 60';
+  $('rf-name-cols').style.color=n>40?'var(--danger, #c0392b)':'';
+  $('rf-summary-cols').style.color=s>60?'var(--danger, #c0392b)':'';
+}
 function syncCardAuthFields(){const f=$('registry-form'),a=f.elements.auth.value;
   $('rf-header-group').style.display=a==='header'?'':'none';
   $('rf-query-group').style.display=a==='query'?'':'none';
@@ -1149,6 +1175,7 @@ function openEditor(item,trigger){
   const f=$('registry-form');f.reset();editorTrigger=trigger;
   f.elements.id.value=item?.id||'';f.elements.id.readOnly=!!item;
   f.elements.name.value=item?.name||'';
+  f.elements.summary.value=item?.summary||'';
   f.elements.addresses.value=(item?.addresses||[])[0]||'';
   const a=item?.auth||'bearer';
   f.elements.auth.value=a.startsWith('query:')?'query':a;
@@ -1157,7 +1184,7 @@ function openEditor(item,trigger){
   f.elements.endpoints.value=(item?.endpoints||[]).map(e=>[e.method,e.path,e.summary].filter(Boolean).join(' ')).join('\n');
   f.elements.notes.value=item?.notes||'';
   f.elements.credentials.value='';
-  syncCardAuthFields();
+  syncCardAuthFields();syncCardWidthHints();
   $('registry-editor-title').textContent=item?'编辑服务卡片':'新增服务卡片';
   $('registry-delete').hidden=!item;$('registry-delete').disabled=false;
   if(item?.credential_fields?.length){
@@ -1192,6 +1219,8 @@ async function loadRegistry(){
   await refreshGrant();
 }
 $('registry-form').elements.auth.addEventListener('change',syncCardAuthFields);
+$('registry-form').elements.name.addEventListener('input',syncCardWidthHints);
+$('registry-form').elements.summary.addEventListener('input',syncCardWidthHints);
 $('registry-close').addEventListener('click',()=>closeEditor(false));
 $('registry-cancel').addEventListener('click',()=>closeEditor(false));
 $('registry-delete').addEventListener('click',async e=>{
@@ -1218,7 +1247,10 @@ $('registry-form').addEventListener('submit',async e=>{
   e.preventDefault();const f=e.target,b=f.querySelector('.modal-footer .btn-primary');b.disabled=true;
   try{
     const a=f.elements.auth.value;
-    const card={id:f.elements.id.value.trim(),name:f.elements.name.value.trim(),
+    const nCols=dispWidth(f.elements.name.value.trim()),sCols=dispWidth(f.elements.summary.value.trim());
+    if(nCols>40)throw new Error(`服务商名超过 40 列显示宽度（当前 ${nCols} 列）`);
+    if(sCols>60)throw new Error(`summary 超过 60 列显示宽度（当前 ${sCols} 列）`);
+    const card={id:f.elements.id.value.trim(),name:f.elements.name.value.trim(),summary:f.elements.summary.value.trim(),
       addresses:(()=>{const v=f.elements.addresses.value.trim();return v?[v]:[]})(),
       credentials:{},auth:a==='query'?('query:'+f.elements.query_param.value.trim()):a,
       header_name:f.elements.header_name.value.trim(),
