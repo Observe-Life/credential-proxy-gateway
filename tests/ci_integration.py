@@ -105,9 +105,13 @@ class Mcp:
         if "error" in env:
             return {"_error": env["error"]}
         try:
-            return json.loads(env["result"]["content"][0]["text"])
+            data = json.loads(env["result"]["content"][0]["text"])
         except Exception:
             return env.get("result", env)
+        # CredentialResponse 序列化后是 {"result": <载荷>}，解掉这一层包装。
+        if isinstance(data, dict) and list(data.keys()) == ["result"]:
+            return data["result"]
+        return data
 
 
 def fixture_card(cid="ci-fixture", name="CI Fixture Card", **extra):
