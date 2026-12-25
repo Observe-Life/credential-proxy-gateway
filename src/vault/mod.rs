@@ -306,6 +306,9 @@ impl Vault {
     /// 卡片名称全库唯一闸（任务书 3.2/3.4）：查重与运行时查卡共用
     /// gateway::normalize_key；放在统一写入层，MCP 注册、网页保存与
     /// import.json 导入全走这里，import 无法绕过。更新自身不算撞名。
+    /// 同时对卡名与别卡标识做双向互撞拒注：运行期「名称优先、标识兜底」下，
+    /// 若卡 A 名恰好等于卡 B 标识，按该串调用会静默命中 A、B 的标识兜底永不
+    /// 可达，必须在写入层从源头消除歧义。
     fn ensure_unique_card_name(&self, card: &crate::gateway::ServiceCard) -> Result<()> {
         let key = crate::gateway::normalize_key(&card.name);
         let ids: Vec<String> = {
@@ -318,12 +321,31 @@ impl Vault {
         for id in ids {
             if id == card.id { continue; }
             if let Ok(other) = self.get_service_card(&id) {
-                if crate::gateway::normalize_key(&other.name) == key {
+                let other_key = crate::gateway::normalize_key(&other.name);
+                if other_key == key {
                     return Err(ConnectorError::new(
                         ErrorCode::BadRequest,
                         format!(
                             "服务商名 '{}' 与已有卡片重名（归一化后相同）：撞车卡片 id={}（已有名称 '{}'），拒绝写入",
                             card.name, id, other.name
+                        ),
+                    ));
+                }
+                if id == key {
+                    return Err(ConnectorError::new(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "服务商名 '{}' 与已有卡片标识撞车：撞车卡片 id={}（名称 '{}'），拒绝写入",
+                            card.name, id, other.name
+                        ),
+                    ));
+                }
+                if card.id == other_key {
+                    return Err(ConnectorError::new(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "卡片标识 '{}' 与已有卡片名称撞车（归一化后相同）：撞车卡片 id={}（名称 '{}'），拒绝写入",
+                            card.id, id, other.name
                         ),
                     ));
                 }
@@ -708,6 +730,27 @@ mod tests {
         let e = v.put_service_card(test_card("import-long", &long)).unwrap_err();
         assert_eq!(e.code, ErrorCode::BadRequest);
         assert!(e.message.contains("40") && e.message.contains("42"), "{}", e.message);
+    }
+
+    #[test]
+    fn card_name_and_other_card_id_cross_collision_rejected_both_directions() {
+        // 重要②：写入层双向拒注——新卡名归一后不得等于既有卡标识；新卡标识
+        // 不得等于既有卡名的归一值（否则运行期「名称优先」静默吞掉标识兜底）。
+        let v = temp_vault();
+        v.init("pw").unwrap();
+        v.put_service_card(test_card("card-a", "豆包搜索（国内版）")).unwrap();
+        // 方向一：新卡名归一后 = 既有卡标识 → 拒注并写明撞车卡
+        let e = v.put_service_card(test_card("cross-by-name", "card-a")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadRequest);
+        assert!(e.message.contains("标识撞车") && e.message.contains("card-a"), "{}", e.message);
+        // 方向二：新卡标识 = 既有卡名的归一值 → 拒注并写明撞车卡
+        let e = v
+            .put_service_card(test_card("豆包搜索(国内版)", "另一张卡"))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadRequest);
+        assert!(e.message.contains("名称撞车") && e.message.contains("card-a"), "{}", e.message);
+        // 自身更新（同名同 id）不受影响
+        v.put_service_card(test_card("card-a", "豆包搜索（国内版）")).unwrap();
     }
 
     #[test]

@@ -117,7 +117,7 @@ fn error_data_with_guide(card: &crate::gateway::ServiceCard, mut d: ErrorData) -
     let guide = serde_json::to_string_pretty(&card.metadata()).unwrap_or_default();
     d.message = format!(
         "{}\n\n—— 该卡片的完整说明（card_guide 查询参数 card=\"{}\"）——\n{}",
-        d.message, card.id, guide
+        d.message, card.name, guide
     ).into();
     d
 }
@@ -1611,6 +1611,32 @@ mod tests {
         for value in ["", "0", "4", "1441", "-5", "1.5", "abc", "18446744073709551616"] {
             assert!(parse_mcp_idle_timeout(Some(value)).is_err(), "accepted: {value}");
         }
+    }
+
+    /// D1（第五轮评审阻断）：卡片调用失败回执的导流句必须给「卡名」（card_guide
+    /// 的查询钥匙），不得把内部标识 card.id 当查询值；名称与标识故意不同，
+    /// 防 id==name 的旧盲区互相掩护。
+    #[test]
+    fn error_guide_advertises_card_name_not_card_id() {
+        let card: crate::gateway::ServiceCard = serde_json::from_value(serde_json::json!({
+            "id": "guide-card",
+            "name": "导流测试卡",
+            "notes": "guide sentence marker"
+        }))
+        .unwrap();
+        let d = error_data_with_guide(
+            &card,
+            ErrorData::invalid_params("目标主机不在这张卡片的允许地址里", None),
+        );
+        let msg = d.message.to_string();
+        assert!(
+            msg.contains("card_guide 查询参数 card=\"导流测试卡\""),
+            "guide sentence must point to the card name: {msg}"
+        );
+        assert!(
+            !msg.contains("card=\"guide-card\""),
+            "guide sentence must not advertise the internal id as query key: {msg}"
+        );
     }
 
     /// 任务书 3.2：名单显示端取消截断（`…`），roster_line 直接全名；超限在注册闸即拒。

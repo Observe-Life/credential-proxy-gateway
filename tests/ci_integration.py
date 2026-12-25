@@ -478,6 +478,26 @@ def t_invoke_missing_params_two_part():
     assert ROSTER_HEADER not in msg, f"roster must not be appended to handler errors: {msg[:300]}"
 
 
+def t_invoke_params_null_framework_reject_two_part():
+    """重要③(c)：gateway_invoke 的 params:null（及完全缺 params）由 rmcp 框架
+    拒参，走 isError 两段回执：首行 [invalid_params]，第一段保留框架原错误
+    （failed to deserialize parameters），第二段 gateway_invoke 用法+三族目录+
+    当前名单，各只出现一次。"""
+    for label, args in [("params:null", {"tool": "host_list", "params": None}),
+                        ("缺 params", {"tool": "host_list"})]:
+        r = MCP.call("gateway_invoke", args)
+        msg = assert_tool_error(r, "invalid_params", "failed to deserialize parameters")
+        assert "—— gateway_invoke 用法 ——" in msg, f"{label}: {msg[:400]}"
+        assert "可执行范围只有远程操作族 23 项" in msg, f"{label}: {msg[:400]}"
+        assert ROSTER_HEADER in msg, f"{label}: {msg[:400]}"
+        assert msg.index("failed to deserialize parameters") < msg.index("—— gateway_invoke 用法 ——"), \
+            f"{label}: framework error must precede usage: {msg[:400]}"
+        assert msg.count("—— gateway_invoke 用法 ——") == 1, f"{label}: usage duplicated"
+        assert msg.count("可执行范围只有远程操作族 23 项") == 1, f"{label}: directory duplicated"
+        assert msg.count(ROSTER_HEADER) == 1, f"{label}: roster duplicated"
+        assert "不认识工具名" not in msg, f"{label}: wrong path: {msg[:300]}"
+
+
 def t_guides_keep_full_original_text():
     """item 5：23 条瘦身前描述原文全量进内置手册（golden 基线逐条对照，防漂移）。
     导流句在手册首部、条目段之外，天然不参与本比对（任务书改动 4）。"""
@@ -541,7 +561,7 @@ def t_card_call_failure_two_part_receipt():
     assert msg, f"expected failure, got: {r}"
     assert "目标主机 blocked.invalid 不在这张卡片的允许地址里" in msg, \
         f"first part must keep original error: {msg[:300]}"
-    sep = "—— 该卡片的完整说明（card_guide 查询参数 card=\"ci-2part\"）——"
+    sep = "—— 该卡片的完整说明（card_guide 查询参数 card=\"Two Part Card\"）——"
     assert sep in msg, msg[:300]
     assert msg.index("不在这张卡片的允许地址里") < msg.index(sep), "first part must precede separator"
     assert "CI two-part notes marker" in msg, "second part (card guide) missing"
@@ -574,7 +594,7 @@ def t_card_call_failure_two_part_receipt():
         msg = err_msg(r)
         assert msg, f"expected failure, got: {r}"
         assert "上游 MCP HTTP 500" in msg, f"first part must keep upstream error: {msg[:300]}"
-        assert 'card_guide 查询参数 card="ci-mcp-500"' in msg, msg[:300]
+        assert 'card_guide 查询参数 card="Mcp Fail Card"' in msg, msg[:300]
         assert "CI mcp-500 notes marker" in msg, msg[:300]
     finally:
         srv.shutdown()
@@ -588,7 +608,7 @@ def t_card_call_failure_two_part_receipt():
     msg = err_msg(r)
     assert "这张卡片没有填服务方网址" in msg, \
         f"first part must keep resolve_url original error: {msg[:300]}"
-    assert 'card_guide 查询参数 card="ci-nourl"' in msg, msg[:300]
+    assert 'card_guide 查询参数 card="No Url Card"' in msg, msg[:300]
     assert "CI no-url notes marker" in msg, "second part (card guide) missing on no-url path"
     audit = http("/api/audit?limit=100")
     entries = audit.get("entries", []) if isinstance(audit, dict) else []
@@ -603,6 +623,32 @@ def t_card_call_failure_two_part_receipt():
     assert msg, f"expected failure, got: {r}"
     assert "该卡片的完整说明" in msg, f"framework param error must carry guide: {msg[:300]}"
     assert "CI two-part notes marker" in msg, msg[:300]
+
+
+def t_error_guide_uses_card_name_and_is_reachable():
+    """D1（第五轮评审阻断）：卡片调用失败回执的导流句必须印卡名（card_guide 的
+    查询钥匙），不得印内部标识 card.id；名称与标识故意不同（防 id==name 盲区
+    互相掩护），并照导流句里的 card= 值实际查一次 card_guide 验证可达。"""
+    r = MCP.call("gateway_register_card",
+                 fixture_card("guide-card", "导流测试卡", notes="guide reachable notes"))
+    assert r.get("ok") is True, r
+    r = MCP.call("gateway_request", {"card_id": "导流测试卡", "method": "GET",
+                                     "url": "https://blocked.invalid/x"})
+    msg = err_msg(r)
+    assert msg, f"expected failure, got: {r}"
+    sep = "—— 该卡片的完整说明（card_guide 查询参数 card=\"导流测试卡\"）——"
+    assert sep in msg, f"guide sentence must advertise card name, not id: {msg[:400]}"
+    assert 'card="guide-card"' not in msg, \
+        f"guide sentence must not advertise internal id as query key: {msg[:400]}"
+    marker = "card_guide 查询参数 card=\""
+    start = msg.index(marker) + len(marker)
+    advertised = msg[start:msg.index("\"", start)]
+    assert advertised == "导流测试卡", f"advertised key must be card name: {advertised!r}"
+    # 可达性：照导流句的 card= 值查 card_guide 必须命中同一张卡
+    guide = MCP.call("card_guide", {"card": advertised})
+    assert guide.get("id") == "guide-card", f"guide sentence key unreachable: {guide}"
+    assert guide.get("name") == "导流测试卡", guide
+    assert guide.get("notes") == "guide reachable notes", guide
 
 
 def t_host_error_mentions_hash_hint():
@@ -710,7 +756,7 @@ def t_iserror_business_error_channels():
                                      "url": "https://blocked.invalid/x"})
     assert_tool_error(r, "bad_request",
                       "目标主机 blocked.invalid 不在这张卡片的允许地址里",
-                      "—— 该卡片的完整说明（card_guide 查询参数 card=\"ci-iserr\"）——",
+                      "—— 该卡片的完整说明（card_guide 查询参数 card=\"报错通道（卡）\"）——",
                       "iserr notes marker")
     # 假主机：isError + 标签或哈希提示 + 当前主机名单 + 族手册节
     r = MCP.call("gateway_invoke",
@@ -725,6 +771,52 @@ def t_protocol_frame_error_stays_jsonrpc():
     assert "error" in env, f"expected JSON-RPC error for unknown method: {env}"
     assert "result" not in env, f"unknown method must not become a tool result: {env}"
     assert env["error"].get("code") in (-32601, -32600), env
+
+
+def t_protocol_frame_malformed_stays_jsonrpc():
+    """重要③(a)：协议层反例——tools/call 请求帧畸形（params 非对象/为 null、
+    缺 name、name 类型错）仍回 JSON-RPC error，不得被 isError 转换过界。"""
+    def send(params):
+        try:
+            return MCP.raw("tools/call", params)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode()
+            try:
+                return json.loads(body)
+            except json.JSONDecodeError:
+                return sse_data(body)
+
+    for label, params in [("params 非对象字符串", "not-an-object"),
+                          ("params 为 null", None),
+                          ("tools/call 缺 name", {"arguments": {}}),
+                          ("name 类型错", {"name": 123, "arguments": {}})]:
+        env = send(params)
+        assert "error" in env, f"{label}: expected JSON-RPC error, got {env}"
+        assert "result" not in env, f"{label}: protocol error must not become tool result: {env}"
+        code = env["error"].get("code")
+        assert isinstance(code, int) and code < 0, (label, env)
+        assert "isError" not in json.dumps(env, ensure_ascii=False), (label, env)
+
+
+def t_card_guide_normalized_width_variant_hits():
+    """重要③(b)：card_guide 归一化变体命中——用既有「豆包搜索（国内版）」同形
+    构造测试卡，登记全角括号名后按半角括号变体查必须命中同一张卡。"""
+    name = "豆包搜索（国内版）测试"
+    variant = "豆包搜索(国内版)测试"
+    r = MCP.call("gateway_register_card",
+                 fixture_card("ci-guide-fw", name, notes="guide width variant notes"))
+    assert r.get("ok") is True, r
+    hit = MCP.call("card_guide", {"card": variant})
+    assert hit.get("id") == "ci-guide-fw", f"halfwidth variant must hit by name: {hit}"
+    assert hit.get("name") == name, hit
+    assert hit.get("notes") == "guide width variant notes", hit
+    # 原文全角同样命中；前后空白经归一化也命中
+    for key in (name, f"  {variant}  "):
+        hit = MCP.call("card_guide", {"card": key})
+        assert hit.get("id") == "ci-guide-fw", f"variant {key!r} must hit: {hit}"
+    # 反向对照：按内部标识查仍必须失败（card_guide 严格按名，无标识兜底）
+    miss = MCP.call("card_guide", {"card": "ci-guide-fw"})
+    assert_tool_error(miss, "card_not_found", "卡片不存在：'ci-guide-fw'", "当前名单：")
 
 
 def t_card_key_lookup_by_name_all_three_entries():
@@ -817,9 +909,10 @@ def t_name_gate_unique_rejects_and_import_no_bypass():
     # 同名再注拒
     r = MCP.call("gateway_register_card", fixture_card("ci-space2", "Gitee 码云"))
     assert_tool_error(r, "bad_request", "重名", "ci-space")
-    # 空名/首尾空白/危险字符/控制符拒
+    # 空名/首尾空白/危险字符/控制符/零宽·双向控制·行分隔等不可见格式字符拒
     for i, bad_name in enumerate(["", " 前导", "尾随 ", "a/b", "a\\b", "a|b", "a｜b",
-                                  'a"b', "a'b", "a\u0000b"]):
+                                  'a"b', "a'b", "a\u0000b", "豆包搜索\u200b（国内版）",
+                                  "a\u202eb", "a\u2028b", "a\ufeffb"]):
         r = MCP.call("gateway_register_card", fixture_card(f"ci-bad-{i}", bad_name))
         assert_tool_error(r, "bad_request", "服务商名")
     # 超 40 列注册即拒（回报当前列数）
@@ -832,6 +925,27 @@ def t_name_gate_unique_rejects_and_import_no_bypass():
     # 这里验证导入的 40 列合法卡已入库且与注册卡撞名时注册被拒。
     r = MCP.call("gateway_register_card", fixture_card("ci-legacy-clash", LEGACY_NAME))
     assert_tool_error(r, "bad_request", "重名", LEGACY_ID)
+
+
+def t_card_name_id_cross_collision_rejected():
+    """重要②：写入层双向拒注——新卡名归一后不得等于任何既有卡标识，新卡标识
+    不得等于任何既有卡名的归一值；报错写明撞车卡片，防「名称优先」静默吞掉
+    标识兜底。两个方向各构造一例。"""
+    r = MCP.call("gateway_register_card",
+                 fixture_card("ci-cross-id", "互撞测试卡（全角）"))
+    assert r.get("ok") is True, r
+    # 方向一：新卡名（归一后）= 既有卡标识
+    r = MCP.call("gateway_register_card",
+                 fixture_card("ci-cross-by-name", "ci-cross-id"))
+    assert_tool_error(r, "bad_request", "标识撞车", "ci-cross-id", "拒绝写入")
+    # 方向二：新卡标识 = 既有卡名的归一值（全角括号折半后相同）
+    r = MCP.call("gateway_register_card",
+                 fixture_card("互撞测试卡(全角)", "互撞测试卡二"))
+    assert_tool_error(r, "bad_request", "名称撞车", "ci-cross-id", "拒绝写入")
+    # 原卡（id 与自身名不互撞）自身更新不受影响
+    r = MCP.call("gateway_register_card",
+                 fixture_card("ci-cross-id", "互撞测试卡（全角）", notes="self update"))
+    assert r.get("ok") is True, r
 
 
 def t_host_label_gate_lookup_and_hash_fallback():
@@ -848,8 +962,9 @@ def t_host_label_gate_lookup_and_hash_fallback():
     # 全半角变体标签撞名拒注（复用归一化同口径）
     r = add_host("CI 主机(全角)", "192.0.2.11")
     assert_tool_error(r, "bad_request", "重名", hid, "CI 主机（全角）")
-    # 空/首尾空白/危险字符/超宽标签拒
-    for bad in ["", " 前导", "尾随 ", "坏/标签", "坏|标签", "标" * 21]:
+    # 空/首尾空白/危险字符/不可见格式字符/超宽标签拒
+    for bad in ["", " 前导", "尾随 ", "坏/标签", "坏|标签", "标" * 21,
+                "坏\u200b标签", "坏\u202e标签", "坏\u2029标签"]:
         r = add_host(bad, "192.0.2.12")
         assert_tool_error(r, "bad_request", "主机标签")
     # host_id 按标签命中
@@ -885,16 +1000,21 @@ def main():
         ("改动3 旧名直调被拒附族手册", t_old_name_direct_call_rejected),
         ("改动1 invoke 未知 tool 附三族目录", t_invoke_unknown_tool),
         ("改动1 invoke 缺参两段回执", t_invoke_missing_params_two_part),
+        ("重要③(c) invoke params:null/缺 params 框架拒参两段回执", t_invoke_params_null_framework_reject_two_part),
         ("重要1 invoke 缺 tool 字段两段兜底", t_invoke_missing_tool_field_two_part),
         ("item5 手册含全量描述原文（golden）", t_guides_keep_full_original_text),
         ("item6 宽度超限拒绝与边界放行", t_width_limits_reject),
         ("item6+任务书3.2 名单全名不截断与合法导入", t_roster_full_name_no_truncation_import_ok),
         ("item7 卡片调用失败两段回执", t_card_call_failure_two_part_receipt),
+        ("D1 导流句印卡名且可查 card_guide", t_error_guide_uses_card_name_and_is_reachable),
         ("item7+任务书3.3/3.6 invoke 假主机 isError+名单", t_host_error_mentions_hash_hint),
         ("整改项二 isError 业务错通道", t_iserror_business_error_channels),
         ("整改项二 协议层错仍 JSON-RPC error", t_protocol_frame_error_stays_jsonrpc),
+        ("重要③(a) 协议帧畸形仍 JSON-RPC error", t_protocol_frame_malformed_stays_jsonrpc),
+        ("重要③(b) card_guide 全半角变体命中", t_card_guide_normalized_width_variant_hits),
         ("整改项三 三入口按名调用与归一化/标识兜底", t_card_key_lookup_by_name_all_three_entries),
         ("整改项三 名称闸唯一/字符集/网页通道", t_name_gate_unique_rejects_and_import_no_bypass),
+        ("重要② 卡名与别卡标识双向互撞拒注", t_card_name_id_cross_collision_rejected),
         ("整改项三 主机标签闸+标签命中+哈希兜底", t_host_label_gate_lookup_and_hash_fallback),
         ("M2 200 卡解耦不变性与满载名单实测", t_decoupling_invariance_200_cards),
     ]:

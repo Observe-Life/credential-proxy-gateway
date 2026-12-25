@@ -56,8 +56,9 @@ pub fn normalize_key(s: &str) -> String {
 }
 
 /// 服务商名与主机标签共用的注册闸（任务书 3.2/3.3）：禁空名、首尾空白、
-/// 危险字符（引号、反斜杠、正斜杠、竖线、控制符）；允许内部空格、全角括号、
-/// 汉字；显示宽度超过 max_cols 注册即拒（名单不再截断显示）。
+/// 危险字符（引号、反斜杠、正斜杠、竖线、控制符、零宽/双向控制/行分隔等
+/// 不可见格式字符）；允许内部空格、全角括号、汉字；显示宽度超过 max_cols
+/// 注册即拒（名单不再截断显示）。
 pub fn validate_key_label(raw: &str, max_cols: usize, what: &str) -> Result<()> {
     if raw.trim().is_empty() {
         return Err(bad(&format!("{what}不能为空")));
@@ -66,13 +67,23 @@ pub fn validate_key_label(raw: &str, max_cols: usize, what: &str) -> Result<()> 
         return Err(bad(&format!("{what}首尾不能有空白")));
     }
     let normalized = normalize_key(raw);
-    if normalized.chars().any(|c| c.is_control())
-        || normalized
-            .chars()
-            .any(|c| matches!(c, '\'' | '"' | '\\' | '/' | '|'))
+    if normalized.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+            )
+    }) || normalized
+        .chars()
+        .any(|c| matches!(c, '\'' | '"' | '\\' | '/' | '|'))
     {
         return Err(bad(&format!(
-            "{what}不能包含引号、反斜杠、正斜杠、竖线或控制符"
+            "{what}不能包含引号、反斜杠、正斜杠、竖线、控制符、零宽/双向控制/行分隔等不可见格式字符"
         )));
     }
     let cols = display_width(raw);
@@ -1050,6 +1061,31 @@ mod tests {
                 "existing production card name rejected: {name}"
             );
         }
+    }
+
+    #[test]
+    fn name_gate_rejects_invisible_format_and_separators() {
+        // 重要①：零宽（Cf）、双向控制（Cf）与行/段分隔（Zl/Zp）不是 Rust
+        // char::is_control（仅 Cc），放行会造出「注册成功、按可见文字查询永不可达」
+        // 的死卡；卡名与主机标签共过此闸。
+        for ch in [
+            '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}',
+            '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}',
+            '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+            '\u{2028}', '\u{2029}',
+        ] {
+            let name = format!("豆包搜索{ch}（国内版）");
+            let e = validate_key_label(&name, 40, "服务商名").unwrap_err();
+            assert!(
+                e.message.contains("不可见格式字符"),
+                "U+{:04X} must be rejected: {}",
+                ch as u32,
+                e.message
+            );
+            assert!(validate_key_label(&name, 40, "主机标签").is_err());
+        }
+        // 可见同形（不含不可见字符）合法；存量名称形态不受影响
+        assert!(validate_key_label("豆包搜索（国内版）", 40, "服务商名").is_ok());
     }
 
     #[test]
