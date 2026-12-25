@@ -179,6 +179,36 @@ def t_card_summary_field():
         f"summary round-trip failed: {card.get('summary')!r}"
 
 
+def t_card_guide_hit():
+    """item 2：card_guide 按卡名精确命中，返回库内完整原文。"""
+    r = MCP.call("card_guide", {"card": "ci-fixture"})
+    assert r.get("id") == "ci-fixture", r
+    assert r.get("name") == "CI Fixture Card", r
+    assert r.get("addresses") == ["example.invalid"], r
+    assert r.get("notes") == "CI fixture card notes", r
+    assert "credential_fields" in r, r
+    assert "proxy_configured" in r, r
+
+
+def t_card_guide_builtin_ssh_sftp_session():
+    """item 2：内置三份工具族手册。"""
+    for key, marker in [("ssh", "host_add"), ("sftp", "sftp_download_file"),
+                        ("session", "session_open")]:
+        r = MCP.call("card_guide", {"card": key})
+        guide = r.get("guide", "") if isinstance(r, dict) else ""
+        assert marker in guide, f"{key} manual missing {marker}: {str(r)[:200]}"
+
+
+def t_card_guide_miss_lists_roster():
+    """item 2：查无此卡，报错文案含名单。"""
+    r = MCP.call("card_guide", {"card": "不存在的卡"})
+    msg = r.get("_error", {}).get("message", "") if isinstance(r, dict) else ""
+    assert "卡片不存在：'不存在的卡'" in msg, msg
+    assert "当前名单：" in msg, msg
+    assert "ci-fixture" in msg, msg
+    assert "重试" in msg, msg
+
+
 def main():
     global MCP
     MCP = Mcp()
@@ -188,6 +218,9 @@ def main():
         ("host_list 空库返回", t_host_list_empty),
         ("注册卡片并列出", t_register_and_list_cards),
         ("item1 卡片 summary 字段", t_card_summary_field),
+        ("item2 card_guide 精确命中", t_card_guide_hit),
+        ("item2 内置工具族手册", t_card_guide_builtin_ssh_sftp_session),
+        ("item2 查无此卡附名单", t_card_guide_miss_lists_roster),
     ]:
         check(name, fn)
 
