@@ -39,10 +39,11 @@ def check(name, fn):
 
 def http(path, obj=None, method=None, headers=None):
     data = json.dumps(obj).encode() if obj is not None else None
+    # 网页 API 的写请求要过 Origin/Host 同源校验：带上与 Host 一致的 Origin。
     req = urllib.request.Request(
         BASE + path,
         data=data,
-        headers={"Content-Type": "application/json", **(headers or {})},
+        headers={"Content-Type": "application/json", "Origin": BASE, **(headers or {})},
         method=method or ("POST" if data else "GET"),
     )
     try:
