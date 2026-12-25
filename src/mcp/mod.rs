@@ -1630,7 +1630,8 @@ mod tests {
         let card2 = serde_json::json!({"id": "legacy2", "name": "窄名卡", "summary": summary});
         let line2 = roster_line(&card2);
         let shown2 = line2.get("line").and_then(Value::as_str).unwrap();
-        assert_eq!(shown2, format!("窄名卡｜{}", "长".repeat(40)));
+        let expected2 = format!("窄名卡｜{}", "长".repeat(40));
+        assert_eq!(shown2, expected2.as_str());
         assert_eq!(line2.get("summary").and_then(Value::as_str), Some(summary.as_str()));
     }
 
