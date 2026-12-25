@@ -1410,7 +1410,7 @@ impl ServerHandler for McpServer {
     /// 提取不到卡片就原错误透传，不瞎猜。其余工具与全部成功路径行为不变。
     /// 任务书改动 2（isError 通道）：所有进入本出口的业务/参数错误统一转成
     /// Ok(CallToolResult{isError:true, 正文首行带 [错误码]})，JSON-RPC error 仅剩
-    /// 协议层（请求帧畸形、未知 method）；23 个处理函数仍照旧返回 Err。
+    /// 协议层（未知 method、部分畸形请求帧回 JSON-RPC error；params 非对象由传输层直接 HTTP 415）；23 个处理函数仍照旧返回 Err。
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,

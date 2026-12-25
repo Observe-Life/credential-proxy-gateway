@@ -774,8 +774,36 @@ def t_protocol_frame_error_stays_jsonrpc():
 
 
 def t_protocol_frame_malformed_stays_jsonrpc():
-    """重要③(a)：协议层反例——tools/call 请求帧畸形（params 非对象/为 null、
-    缺 name、name 类型错）仍回 JSON-RPC error，不得被 isError 转换过界。"""
+    """重要③(a)：协议层反例——tools/call 请求帧畸形仍停在协议/传输层，
+    不得被 isError 转换过界。params 非对象字符串实测被传输层 HTTP 415 纯文本
+    拒绝（接受任意 HTTP 4xx 或 JSON-RPC error）；其余三形态回 JSON-RPC error。"""
+    # 形态一：params 为非对象字符串 → HTTP 4xx（实测 415）或 JSON-RPC error 均可，
+    # 但绝不能出现 result 或 isError（未越界进工具结果通道）。
+    status, body, env = None, None, None
+    try:
+        env = MCP.raw("tools/call", "not-an-object")
+        assert "error" in env, f"params 非对象字符串: expected JSON-RPC error, got {env}"
+    except urllib.error.HTTPError as e:
+        status, body = e.code, e.read().decode()
+        assert 400 <= status < 500, \
+            f"params 非对象字符串: expected HTTP 4xx, got {status}: {body[:200]}"
+    if body is not None:
+        # 传输层纯文本拒同样不得夹带工具结果通道标记
+        assert "isError" not in body and '"result"' not in body, \
+            f"params 非对象字符串: transport rejection must not carry result/isError: {body[:200]}"
+        try:
+            env = json.loads(body)
+        except json.JSONDecodeError:
+            env = None
+        if env is not None:
+            assert "error" in env and "result" not in env, env
+            assert "isError" not in json.dumps(env, ensure_ascii=False), env
+    else:
+        assert env is not None and "result" not in env, \
+            f"params 非对象字符串: protocol error must not become tool result: {env}"
+        assert "isError" not in json.dumps(env, ensure_ascii=False), env
+
+    # 其余三种形态保留 JSON-RPC error 断言
     def send(params):
         try:
             return MCP.raw("tools/call", params)
@@ -786,8 +814,7 @@ def t_protocol_frame_malformed_stays_jsonrpc():
             except json.JSONDecodeError:
                 return sse_data(body)
 
-    for label, params in [("params 非对象字符串", "not-an-object"),
-                          ("params 为 null", None),
+    for label, params in [("params 为 null", None),
                           ("tools/call 缺 name", {"arguments": {}}),
                           ("name 类型错", {"name": 123, "arguments": {}})]:
         env = send(params)
@@ -930,21 +957,22 @@ def t_name_gate_unique_rejects_and_import_no_bypass():
 def t_card_name_id_cross_collision_rejected():
     """重要②：写入层双向拒注——新卡名归一后不得等于任何既有卡标识，新卡标识
     不得等于任何既有卡名的归一值；报错写明撞车卡片，防「名称优先」静默吞掉
-    标识兜底。两个方向各构造一例。"""
+    标识兜底。既有卡名取纯 ASCII 且形如合法卡号（CrossName），方向二的新卡
+    标识才能通过编号校验（只允许 ASCII 字母/数字/-/_）走到互撞闸。"""
     r = MCP.call("gateway_register_card",
-                 fixture_card("ci-cross-id", "互撞测试卡（全角）"))
+                 fixture_card("ci-cross-id", "CrossName"))
     assert r.get("ok") is True, r
     # 方向一：新卡名（归一后）= 既有卡标识
     r = MCP.call("gateway_register_card",
                  fixture_card("ci-cross-by-name", "ci-cross-id"))
     assert_tool_error(r, "bad_request", "标识撞车", "ci-cross-id", "拒绝写入")
-    # 方向二：新卡标识 = 既有卡名的归一值（全角括号折半后相同）
+    # 方向二：新卡标识 = 既有卡名的归一值（卡名为纯 ASCII，本身是合法标识）
     r = MCP.call("gateway_register_card",
-                 fixture_card("互撞测试卡(全角)", "互撞测试卡二"))
+                 fixture_card("CrossName", "互撞测试卡二"))
     assert_tool_error(r, "bad_request", "名称撞车", "ci-cross-id", "拒绝写入")
     # 原卡（id 与自身名不互撞）自身更新不受影响
     r = MCP.call("gateway_register_card",
-                 fixture_card("ci-cross-id", "互撞测试卡（全角）", notes="self update"))
+                 fixture_card("ci-cross-id", "CrossName", notes="self update"))
     assert r.get("ok") is True, r
 
 

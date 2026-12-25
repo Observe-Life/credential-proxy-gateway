@@ -736,21 +736,23 @@ mod tests {
     fn card_name_and_other_card_id_cross_collision_rejected_both_directions() {
         // 重要②：写入层双向拒注——新卡名归一后不得等于既有卡标识；新卡标识
         // 不得等于既有卡名的归一值（否则运行期「名称优先」静默吞掉标识兜底）。
+        // 构造约束：卡号只允许 ASCII 字母/数字/-/_，故既有卡名取纯 ASCII 且形如
+        // 合法卡号（CrossName），方向二才能过 validate() 走到互撞闸。
         let v = temp_vault();
         v.init("pw").unwrap();
-        v.put_service_card(test_card("card-a", "豆包搜索（国内版）")).unwrap();
+        v.put_service_card(test_card("card-a", "CrossName")).unwrap();
         // 方向一：新卡名归一后 = 既有卡标识 → 拒注并写明撞车卡
         let e = v.put_service_card(test_card("cross-by-name", "card-a")).unwrap_err();
         assert_eq!(e.code, ErrorCode::BadRequest);
         assert!(e.message.contains("标识撞车") && e.message.contains("card-a"), "{}", e.message);
         // 方向二：新卡标识 = 既有卡名的归一值 → 拒注并写明撞车卡
         let e = v
-            .put_service_card(test_card("豆包搜索(国内版)", "另一张卡"))
+            .put_service_card(test_card("CrossName", "另一张卡"))
             .unwrap_err();
         assert_eq!(e.code, ErrorCode::BadRequest);
         assert!(e.message.contains("名称撞车") && e.message.contains("card-a"), "{}", e.message);
         // 自身更新（同名同 id）不受影响
-        v.put_service_card(test_card("card-a", "豆包搜索（国内版）")).unwrap();
+        v.put_service_card(test_card("card-a", "CrossName")).unwrap();
     }
 
     #[test]
