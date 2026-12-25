@@ -156,6 +156,19 @@ def t_register_and_list_cards():
     assert "ci-fixture" in ids, ids
 
 
+def t_card_summary_field():
+    """item 1：ServiceCard 新增可选 summary，注册后可见（先红后绿）。"""
+    r = MCP.call("gateway_register_card",
+                 fixture_card("ci-summary", "CI Summary Card", summary="一行用途说明"))
+    assert r.get("ok") is True, r
+    cards = MCP.call("gateway_list_cards", {})
+    by_id = {c["id"]: c for c in cards.get("cards", [])}
+    card = by_id.get("ci-summary")
+    assert card is not None, "ci-summary card missing"
+    assert card.get("summary") == "一行用途说明", \
+        f"summary round-trip failed: {card.get('summary')!r}"
+
+
 def main():
     global MCP
     MCP = Mcp()
@@ -164,6 +177,7 @@ def main():
         ("tools/list 工具面齐全", t_tools_list_shape),
         ("host_list 空库返回", t_host_list_empty),
         ("注册卡片并列出", t_register_and_list_cards),
+        ("item1 卡片 summary 字段", t_card_summary_field),
     ]:
         check(name, fn)
 
