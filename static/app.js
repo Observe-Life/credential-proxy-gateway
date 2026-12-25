@@ -1141,24 +1141,9 @@ setInterval(refreshGrant,10000);
 let editorSnapshot='',editorTrigger=null;
 function editorState(){return JSON.stringify(Object.fromEntries(new FormData($('registry-form'))));}
 function splitLines(v){return (v||'').split('\n').map(s=>s.trim()).filter(Boolean);}
-// 显示宽度计量：全角 2 列、半角 1 列、模糊宽度 1 列、emoji 2 列，与 Rust unicode-width 同口径。
-// 对账样本（应与 src/gateway.rs width_accounting_reference_samples 一致）：abc=3，三个汉字=8，
-// 混a合b测c试d=12，±°=2，😀=2，名字Xy123=11。
-function isWideCp(cp){
-  return (cp>=0x1100&&cp<=0x115F)||(cp>=0x2E80&&cp<=0x303E)||(cp>=0x3041&&cp<=0x33FF)
-    ||(cp>=0x3400&&cp<=0x4DBF)||(cp>=0x4E00&&cp<=0x9FFF)||(cp>=0xA000&&cp<=0xA4CF)
-    ||(cp>=0xAC00&&cp<=0xD7A3)||(cp>=0xF900&&cp<=0xFAFF)||(cp>=0xFE30&&cp<=0xFE4F)
-    ||(cp>=0xFF00&&cp<=0xFF60)||(cp>=0xFFE0&&cp<=0xFFE6)||(cp>=0x1F300&&cp<=0x1FAFF)
-    ||(cp>=0x20000&&cp<=0x3FFFD);
-}
-function dispWidth(s){
-  let w=0;
-  for(const ch of String(s)){
-    const cp=ch.codePointAt(0);
-    w+=isWideCp(cp)?2:1;
-  }
-  return w;
-}
+// 显示宽度计量在 static/width.js（由 scripts/gen_width_table.py 从 Unicode 17.0.0 数据生成，
+// 与 Rust unicode-width 0.2.2 同口径）；对账样本见 tests/width_samples.json，
+// node tests/width_check.mjs 与 Rust 单测共用同一份数据。此处只做前端提示，服务端校验为准。
 function syncCardWidthHints(){
   const f=$('registry-form');
   const n=dispWidth(f.elements.name.value), s=dispWidth(f.elements.summary.value);

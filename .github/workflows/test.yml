@@ -33,11 +33,14 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Install python3
-        run: apt-get update && apt-get install -y --no-install-recommends python3
+      - name: Install python3 and nodejs
+        run: apt-get update && apt-get install -y --no-install-recommends python3 nodejs
 
       - name: Build release binary
         run: cargo generate-lockfile && cargo build --release --locked
+
+      - name: Frontend width reconciliation (node)
+        run: node tests/width_check.mjs
 
       - name: Run integration tests
         run: bash tests/ci_run.sh

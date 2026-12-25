@@ -944,14 +944,25 @@ mod tests {
     }
     #[test]
     fn width_accounting_reference_samples() {
-        // 宽度计量对账用例（与前端 JS、CI Python 侧同口径，同一混合样本）：
-        // 全角 2 列、半角 1 列、模糊宽度 1 列、emoji 2 列。
-        assert_eq!(display_width("abc"), 3);
-        assert_eq!(display_width("三个汉字"), 8);
-        assert_eq!(display_width("混a合b测c试d"), 12);
-        assert_eq!(display_width("±°"), 2); // 模糊宽度字符按 1 列
-        assert_eq!(display_width("😀"), 2); // emoji 按 2 列
-        assert_eq!(display_width("名字Xy123"), 11);
+        // 宽度计量对账样本与前端 JS / node CI 共用同一份数据（tests/width_samples.json），
+        // 由 scripts/gen_width_table.py 维护；任何一侧断言数值改动必须同源生成。
+        #[derive(serde::Deserialize)]
+        struct Sample {
+            text: String,
+            cols: usize,
+        }
+        let raw = include_str!("../../tests/width_samples.json");
+        let samples: Vec<Sample> =
+            serde_json::from_str(raw).expect("tests/width_samples.json parse failed");
+        assert!(samples.len() >= 20, "sample list unexpectedly small");
+        for s in &samples {
+            assert_eq!(
+                display_width(&s.text),
+                s.cols,
+                "width mismatch for sample {:?}",
+                s.text
+            );
+        }
     }
 
     #[test]
