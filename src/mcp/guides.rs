@@ -37,7 +37,7 @@ pub fn ssh_manual() -> String {
     let s4 = format!("## host_connect\n\n{}\n\n", HOST_CONNECT_DESC);
     let s5 = format!("## host_disconnect\n\n{}\n\n", HOST_DISCONNECT_DESC);
     let s6 = format!("## exec\n\n{}\n\n", EXEC_DESC);
-    format!("{head}s0}{s1}{s2}{s3}{s4}{s5}{s6}")
+    format!("{head}{s0}{s1}{s2}{s3}{s4}{s5}{s6}")
 }
 pub fn session_manual() -> String {
     let head = "SESSION 工具族使用手册（瘦身前完整原文，逐条迁移）\n\n".to_string();
@@ -50,7 +50,7 @@ pub fn session_manual() -> String {
     let s6 = format!("## session_read\n\n{}\n\n", SESSION_READ_DESC);
     let s7 = format!("## session_resize\n\n{}\n\n", SESSION_RESIZE_DESC);
     let s8 = format!("## session_close\n\n{}\n\n", SESSION_CLOSE_DESC);
-    format!("{head}s0}{s1}{s2}{s3}{s4}{s5}{s6}{s7}{s8}")
+    format!("{head}{s0}{s1}{s2}{s3}{s4}{s5}{s6}{s7}{s8}")
 }
 pub fn sftp_manual() -> String {
     let head = "SFTP 工具族使用手册（瘦身前完整原文，逐条迁移）\n\n".to_string();
@@ -61,7 +61,7 @@ pub fn sftp_manual() -> String {
     let s4 = format!("## sftp_put_base64\n\n{}\n\n", SFTP_PUT_BASE64_DESC);
     let s5 = format!("## sftp_download_file\n\n{}\n\n", SFTP_DOWNLOAD_FILE_DESC);
     let s6 = format!("## sftp_upload_file\n\n{}\n\n", SFTP_UPLOAD_FILE_DESC);
-    format!("{head}s0}{s1}{s2}{s3}{s4}{s5}{s6}")
+    format!("{head}{s0}{s1}{s2}{s3}{s4}{s5}{s6}")
 }
 #[cfg(test)]
 mod tests {
