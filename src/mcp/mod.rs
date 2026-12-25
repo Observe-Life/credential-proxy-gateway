@@ -100,13 +100,90 @@ fn error_data_with_guide(card: &crate::gateway::ServiceCard, mut d: ErrorData) -
     d
 }
 
+/// gateway_invoke 收到未知 tool 名：报错 + 三族手册目录 + 提示先查 card_guide
+/// （设计 3.4「tool 名不存在时附三族目录+当前名单」的目录部分，任务书改动 1）。
+fn unknown_tool_error(tool: &str) -> ErrorData {
+    fn family_names(family: &str) -> String {
+        guides::TOOL_FAMILY_DESC
+            .iter()
+            .filter(|(_, f, _)| *f == family)
+            .map(|(t, _, _)| *t)
+            .collect::<Vec<_>>()
+            .join("、")
+    }
+    let msg = format!(
+        "gateway_invoke 不认识工具名：'{tool}'。可执行范围只有远程操作族 23 项，按族列出：\n\
+         ssh 族（主机与一次性命令）：{}\n\
+         session 族（交互会话）：{}\n\
+         sftp 族（文件传输）：{}\n\
+         先用 card_guide(\"ssh\"/\"sftp\"/\"session\") 查对应族手册，再 gateway_invoke{{tool, params}}。",
+        family_names("ssh"),
+        family_names("session"),
+        family_names("sftp"),
+    );
+    ErrorData::invalid_params(msg, None)
+}
+
+/// 第三级披露：gateway_invoke 失败回执两段——第一段原错误，第二段附该工具所在族
+/// 手册的相关部分（设计 3.4）。tool 名不在退场集合时错误原样透传（未知名另有目录报错）。
+fn invoke_err_with_manual(tool: &str, mut d: ErrorData) -> ErrorData {
+    if let Some((family, desc)) = guides::tool_entry(tool) {
+        d.message = format!(
+            "{}\n\n—— {tool} 所在 {family} 族手册相关部分（全文：card_guide(\"{family}\")）——\n## {tool}\n\n{desc}",
+            d.message
+        ).into();
+    }
+    d
+}
+
+/// v2 根案（任务书改动 3）：23 项旧工具名直调一律拒绝并指路「已迁入 gateway_invoke，
+/// 先查手册」，回执复用两段机制附对应族手册全文。
+fn retired_tool_rejection(tool: &str) -> ErrorData {
+    let (family, manual) = guides::tool_entry(tool)
+        .and_then(|(family, _)| guides::family_manual(family).map(|m| (family, m)))
+        .unwrap_or(("", String::new()));
+    let msg = format!(
+        "该工具已收进 gateway_invoke（用法：先 card_guide(\"ssh\"/\"sftp\"/\"session\") 查手册，再 gateway_invoke{{tool, params}}）。\n\
+         \n—— {family} 族手册全文（card_guide(\"{family}\") 可随时重查）——\n{manual}",
+    );
+    ErrorData::invalid_params(msg, None)
+}
+
 /// 拍板二（阻断-4 甲案）：参数解析失败也要给两段回执的卡片调用工具面。
 /// `gateway_request`/`gateway_call_mcp`/`gateway_run` 的卡片键是 `card_id`，
 /// `card_guide` 的是 `card`；其余工具不在覆盖范围，错误原样透传。
 const CARD_KEY_TOOLS_BY_CARD_ID: [&str; 3] = ["gateway_request", "gateway_call_mcp", "gateway_run"];
 
 /// 名单固定头部：第一级披露（常驻名单与 list_cards 共用）。
-const ROSTER_HEADER: &str = "以下是本机凭证库全部服务商。要用任何一家，先调 card_guide 拿该卡说明再调。";
+/// 设计 3.2：含义锁定为「名单含服务商与能力，先查手册再调用」，措辞含"能力"字样。
+const ROSTER_HEADER: &str = "以下是本机凭证库全部服务商与能力。要用任何一家/任何能力，先调 card_guide 查其说明，再按说明调用。";
+
+/// 名单尾部固定三行能力项（设计 3.2，写死文本，与卡行同样式，指向内置手册键）。
+/// 23 项远程操作族已退出常驻清单，模型对远程能力的唯一常驻可见入口就是这三行。
+const ROSTER_CAPABILITY_LINES: [&str; 3] = [
+    "远程服务器·连接与命令｜连上服务器跑一次性命令，先查手册 card_guide(\"ssh\")",
+    "远程服务器·交互会话｜开持久终端/自动成 root，先查手册 card_guide(\"session\")",
+    "远程服务器·文件传输｜上传下载远端文件，先查手册 card_guide(\"sftp\")",
+];
+
+/// 第一级常驻清单白名单（设计 3.5，任务书改动 2）：tools/list 只申报这 8 项薄入口，
+/// 写死成常量数组，防今后任何新工具意外回漏；23 项远程操作族一律不进清单。
+const RESIDENT_TOOLS: [&str; 8] = [
+    "card_guide",
+    "gateway_call_mcp",
+    "gateway_invoke",
+    "gateway_list_cards",
+    "gateway_register_card",
+    "gateway_remove_card",
+    "gateway_request",
+    "gateway_run",
+];
+
+/// v2 根案退场集合：23 项远程操作族工具名（单一事实源在 guides::TOOL_FAMILY_DESC）。
+/// call_tool 对这些旧名直调一律拒绝并指路（任务书改动 3）。
+fn is_retired_tool(name: &str) -> bool {
+    guides::TOOL_FAMILY_DESC.iter().any(|(t, _, _)| *t == name)
+}
 
 /// 名单一行：`名字｜summary`；summary 空则只名字。
 /// 存量超宽只在显示层截断加省略号，存储原值不动（见 gateway::truncate_to_cols）。
@@ -126,13 +203,17 @@ fn roster_line(card: &Value) -> Value {
     serde_json::json!({"id": card.get("id"), "name": name, "summary": summary, "line": line})
 }
 
-/// 第一级披露名单文本：头部固定一句 + 每卡一行。每次现读数据库。
+/// 第一级披露名单文本：头部固定一句 + 每卡一行 + 尾部固定三行能力项。每次现读数据库。
 fn roster_text(state: &AppState) -> Result<String, ConnectorError> {
     let cards = state.vault.service_cards()?;
     let mut text = String::from(ROSTER_HEADER);
     for card in &cards {
         text.push('\n');
         text.push_str(roster_line(card).get("line").and_then(Value::as_str).unwrap_or(""));
+    }
+    for line in ROSTER_CAPABILITY_LINES {
+        text.push('\n');
+        text.push_str(line);
     }
     Ok(text)
 }
@@ -587,6 +668,18 @@ pub struct GatewayRun {
     pub timeout: Option<u64>,
 }
 
+/// gateway_invoke 的申报形状刻意极简（设计 3.5）：tool 名 + 自由 params 对象。
+/// 原 typed handler 内部照旧做完整参数校验，服务端把关不缩水。
+/// （设计预留的可选 target 说明留给手册演进，本期只实装 tool/params。）
+#[derive(Deserialize, JsonSchema)]
+pub struct GatewayInvokeRequest {
+    /// 远程操作工具名（host_*/session_*/sftp_*/exec 等 23 项）。先 card_guide("ssh"/"sftp"/"session") 查手册再填。
+    pub tool: String,
+    /// 该工具的参数对象，字段以手册为准；网关侧按原 handler 做完整校验。
+    #[serde(default)]
+    pub params: Value,
+}
+
 
 #[tool_router]
 impl McpServer {
@@ -758,6 +851,63 @@ impl McpServer {
         }
         let out = outcome.map_err(|e| card_err_with_guide(&card, e))?;
         Ok(Json(CredentialResponse { result: out }))
+    }
+
+    #[tool(description = "统一执行入口：远程操作族（SSH 主机/会话/SFTP 共 23 项）已退出工具清单，一律经此调用。用法：先 card_guide(\"ssh\"/\"sftp\"/\"session\") 查对应族手册拿到参数说明，再 gateway_invoke{tool:\"exec\", params:{...}}。参数校验在网关侧原样执行，失败回执自动附该工具所在族手册的相关部分；tool 名不存在时附三族目录。")]
+    async fn gateway_invoke(
+        &self,
+        Parameters(req): Parameters<GatewayInvokeRequest>,
+    ) -> Result<Json<CredentialResponse>, ErrorData> {
+        if is_retired_tool(&req.tool) {
+            let outcome = self.invoke_dispatch(&req.tool, req.params).await;
+            return outcome
+                .map(|v| Json(CredentialResponse { result: v }))
+                .map_err(|e| invoke_err_with_manual(&req.tool, e));
+        }
+        Err(unknown_tool_error(&req.tool))
+    }
+
+    /// gateway_invoke 分发（任务书改动 1）：按 tool 名把 params 反序列化成既有请求
+    /// 结构体，直接调用现有 handler 方法——23 个方法函数内部逻辑与校验一行不动，
+    /// 只做分发；不走 MCP 路由（tools/call 对旧名的拒绝拦不到这里）。
+    async fn invoke_dispatch(&self, tool: &str, params: Value) -> Result<Value, ErrorData> {
+        fn parse<T: serde::de::DeserializeOwned>(tool: &str, params: &Value) -> Result<T, ErrorData> {
+            serde_json::from_value(params.clone()).map_err(|e| {
+                ErrorData::invalid_params(
+                    format!("gateway_invoke 参数不合法（tool={tool}）：{e}"),
+                    None,
+                )
+            })
+        }
+        fn ok_value<T: serde::Serialize>(Json(v): Json<T>) -> Value {
+            serde_json::to_value(v).unwrap_or(Value::Null)
+        }
+        match tool {
+            "host_list" => self.host_list().await.map(ok_value),
+            "host_add" => self.host_add(Parameters(parse::<AddHostRequest>("host_add", &params)?)).await.map(ok_value),
+            "host_update" => self.host_update(Parameters(parse::<UpdateHostRequest>("host_update", &params)?)).await.map(ok_value),
+            "host_remove" => self.host_remove(Parameters(parse::<HostIdRequest>("host_remove", &params)?)).await.map(ok_value),
+            "host_connect" => self.host_connect(Parameters(parse::<HostIdRequest>("host_connect", &params)?)).await.map(ok_value),
+            "host_disconnect" => self.host_disconnect(Parameters(parse::<HostIdRequest>("host_disconnect", &params)?)).await.map(ok_value),
+            "exec" => self.exec(Parameters(parse::<ExecRequest>("exec", &params)?)).await.map(ok_value),
+            "session_open" => self.session_open(Parameters(parse::<OpenPtyRequest>("session_open", &params)?)).await.map(ok_value),
+            "session_open_root" => self.session_open_root(Parameters(parse::<OpenPtyRequest>("session_open_root", &params)?)).await.map(ok_value),
+            "session_list" => self.session_list().await.map(ok_value),
+            "session_send_text" => self.session_send_text(Parameters(parse::<SendTextRequest>("session_send_text", &params)?)).await.map(ok_value),
+            "session_send_key" => self.session_send_key(Parameters(parse::<SendKeyRequest>("session_send_key", &params)?)).await.map(ok_value),
+            "session_screen" => self.session_screen(Parameters(parse::<SessionIdRequest>("session_screen", &params)?)).await.map(ok_value),
+            "session_read" => self.session_read(Parameters(parse::<SessionIdRequest>("session_read", &params)?)).await.map(ok_value),
+            "session_resize" => self.session_resize(Parameters(parse::<ResizeRequest>("session_resize", &params)?)).await.map(ok_value),
+            "session_close" => self.session_close(Parameters(parse::<SessionIdRequest>("session_close", &params)?)).await.map(ok_value),
+            "sftp_list" => self.sftp_list(Parameters(parse::<SftpListRequest>("sftp_list", &params)?)).await.map(ok_value),
+            "sftp_get" => self.sftp_get(Parameters(parse::<SftpGetRequest>("sftp_get", &params)?)).await.map(ok_value),
+            "sftp_get_base64" => self.sftp_get_base64(Parameters(parse::<SftpGetRequest>("sftp_get_base64", &params)?)).await.map(ok_value),
+            "sftp_put" => self.sftp_put(Parameters(parse::<SftpPutRequest>("sftp_put", &params)?)).await.map(ok_value),
+            "sftp_put_base64" => self.sftp_put_base64(Parameters(parse::<SftpPutBase64Request>("sftp_put_base64", &params)?)).await.map(ok_value),
+            "sftp_download_file" => self.sftp_download_file(Parameters(parse::<SftpDownloadFileRequest>("sftp_download_file", &params)?)).await.map(ok_value),
+            "sftp_upload_file" => self.sftp_upload_file(Parameters(parse::<SftpUploadFileRequest>("sftp_upload_file", &params)?)).await.map(ok_value),
+            _ => Err(unknown_tool_error(tool)),
+        }
     }
 
     #[tool(
@@ -1128,6 +1278,11 @@ impl ServerHandler for McpServer {
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResult, ErrorData> {
         let tool_name = request.name.to_string();
+        // v2 根案（任务书改动 3）：23 项远程操作旧名直调一律拒绝并指路，附对应族
+        // 手册全文；gateway_invoke 内部直调 handler 不走 MCP 路由，不受此拒影响。
+        if is_retired_tool(&tool_name) {
+            return Err(retired_tool_rejection(&tool_name));
+        }
         let arguments = request.arguments.clone();
         let result = self.tool_router.call(
             rmcp::handler::server::tool::ToolCallContext::new(self, request, context),
@@ -1162,16 +1317,23 @@ impl ServerHandler for McpServer {
         }
     }
 
-    /// tools/list 运行期组装：现读数据库，把第一级披露名单追加到
-    /// `gateway_request` 的 description 尾部（改卡后下一次 tools/list 即生效）。
+    /// tools/list 运行期组装（任务书改动 2）：白名单输出——只申报 RESIDENT_TOOLS
+    /// 8 项薄入口，23 项远程操作族与今后任何新工具一律不进清单；现读数据库把
+    /// 第一级披露名单追加到 `gateway_request` 的 description 尾部（改卡后下一次
+    /// tools/list 即生效）。
     async fn list_tools(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
         _context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
-        let mut tools = self.tool_router.list_all();
+        let mut tools: Vec<_> = self
+            .tool_router
+            .list_all()
+            .into_iter()
+            .filter(|t| RESIDENT_TOOLS.contains(&t.name.as_ref()))
+            .collect();
         // fail-open：名单读失败（vault 锁定、单卡密文损坏）不能拖垮整个 tools/list，
-        // 否则 exec 等 SSH 工具从客户端整体消失、连报错自救都做不到。
+        // 否则 8 项薄入口从客户端整体消失、连报错自救都做不到。
         // 名单区降级为一行可见提示，工具表照常返回。
         let roster = match roster_text(&self.state) {
             Ok(text) => text,
@@ -1319,31 +1481,113 @@ mod tests {
         assert_eq!(line2.get("summary").and_then(Value::as_str), Some("长".repeat(40).as_str()));
     }
 
-    /// item5 验收：SSH 族 23 个工具的瘦身描述必须 ≤200 列（用真正的 unicode-width 计量）。
+    /// M1（设计 3.5、任务书改动 2/5）：常驻清单=白名单 8 项薄入口；23 项退场名
+    /// 任何一项出现在清单即判不过；白名单每一项都必须真实存在于路由（防拼写漂移）。
     #[test]
-    fn ssh_family_descriptions_within_200_cols() {
-        const SSH_FAMILY: [&str; 23] = [
-            "host_list", "host_add", "host_update", "host_remove", "host_connect",
-            "host_disconnect", "exec", "session_open", "session_open_root", "session_list",
-            "session_send_text", "session_send_key", "session_screen", "session_read",
-            "session_resize", "session_close", "sftp_list", "sftp_get", "sftp_get_base64",
-            "sftp_put", "sftp_put_base64", "sftp_download_file", "sftp_upload_file",
-        ];
+    fn resident_tool_surface_is_the_8_item_whitelist() {
         let mut router = McpServer::tool_router();
         sanitize_tool_schemas_for_ai_clients(&mut router);
-        let mut seen = 0;
-        for tool in router.list_all() {
-            let name = tool.name.as_ref();
-            if !SSH_FAMILY.contains(&name) {
-                continue;
-            }
-            seen += 1;
-            let desc = tool.description.as_ref().map(|c| c.to_string()).unwrap_or_default();
-            assert!(!desc.is_empty(), "{name} description missing");
-            let w = crate::gateway::display_width(&desc);
-            assert!(w <= 200, "{name} description too wide: {w} cols");
+        let all_names: Vec<String> = router.list_all().iter().map(|t| t.name.to_string()).collect();
+        let listed: Vec<String> = all_names
+            .iter()
+            .filter(|n| RESIDENT_TOOLS.contains(&n.as_str()))
+            .cloned()
+            .collect();
+        assert_eq!(listed.len(), RESIDENT_TOOLS.len(), "whitelist must resolve 1:1; listed={listed:?}");
+        for name in &listed {
+            assert!(
+                all_names.contains(name),
+                "whitelist entry {name} is not registered in the router (typo drift)"
+            );
         }
-        assert_eq!(seen, SSH_FAMILY.len(), "expected all 23 SSH family tools");
+        let mut sorted = listed.clone();
+        sorted.sort();
+        let mut want: Vec<&str> = RESIDENT_TOOLS.to_vec();
+        want.sort();
+        assert_eq!(sorted, want, "resident set must be exactly the 8-item whitelist");
+        // 23 项退场名任何一项都不在清单（M1 机制尺）
+        for (retired, _, _) in guides::TOOL_FAMILY_DESC {
+            assert!(!sorted.contains(&retired.to_string()), "retired tool {retired} leaked into resident list");
+            assert!(is_retired_tool(retired));
+        }
+        // 退场集合不得吞掉白名单薄入口
+        for name in RESIDENT_TOOLS {
+            assert!(!is_retired_tool(name), "resident tool {name} wrongly in retired set");
+        }
+    }
+
+    /// 任务书改动 2：名单头部含"能力"字样、尾部固定三行能力项指向内置手册键。
+    #[test]
+    fn roster_header_and_capability_lines_follow_design_3_2() {
+        assert!(ROSTER_HEADER.contains("能力"), "header must mention 能力: {ROSTER_HEADER}");
+        assert!(ROSTER_HEADER.contains("card_guide"));
+        assert_eq!(ROSTER_CAPABILITY_LINES.len(), 3);
+        for line in ROSTER_CAPABILITY_LINES {
+            assert!(line.contains("｜"), "capability line must match card-line style: {line}");
+            assert!(line.contains("card_guide(\""), "capability line must point to a manual key: {line}");
+        }
+        assert!(ROSTER_CAPABILITY_LINES.iter().any(|l| l.contains("card_guide(\"ssh\")")));
+        assert!(ROSTER_CAPABILITY_LINES.iter().any(|l| l.contains("card_guide(\"session\")")));
+        assert!(ROSTER_CAPABILITY_LINES.iter().any(|l| l.contains("card_guide(\"sftp\")")));
+    }
+
+    /// 任务书改动 4：三份手册首部各带导流句；正文 23 条原文一字不动（段结构校验仍过）。
+    #[test]
+    fn manuals_carry_invoke_redirect_headline() {
+        for manual in [guides::ssh_manual(), guides::session_manual(), guides::sftp_manual()] {
+            assert!(
+                manual.contains(guides::MANUAL_HEAD_NOTE),
+                "manual must carry the gateway_invoke redirect note"
+            );
+            // 导流句必须在首个条目标题之前（正文首部，不得混进条目原文）
+            let note_pos = manual.find(guides::MANUAL_HEAD_NOTE).unwrap();
+            let first_section = manual.find("\n## ").expect("manual must have sections");
+            assert!(note_pos < first_section, "redirect note must sit in the manual head");
+        }
+    }
+
+    /// 任务书改动 3：23 项旧名直调被拒，回执含指路文案与对应族手册全文。
+    #[test]
+    fn retired_tool_rejection_carries_pointer_and_family_manual() {
+        for (name, family) in [("exec", "ssh"), ("session_open", "session"), ("sftp_get", "sftp")] {
+            let e = retired_tool_rejection(name);
+            assert!(e.message.contains("该工具已收进 gateway_invoke"), "{}: {}", name, e.message);
+            assert!(e.message.contains("card_guide"), "{}: {}", name, e.message);
+            assert!(
+                e.message.contains(&format!("## {name}")),
+                "{} receipt must attach family manual: {}",
+                name,
+                &e.message.chars().take(300).collect::<String>()
+            );
+            let manual = guides::family_manual(family).unwrap();
+            assert!(e.message.contains(&manual), "{} receipt must carry the full family manual", name);
+        }
+        for (name, _, _) in guides::TOOL_FAMILY_DESC {
+            assert!(is_retired_tool(name), "{name} must be rejected");
+        }
+    }
+
+    /// 设计 3.4：gateway_invoke 失败回执两段——第一段原错误，第二段附该工具所在族
+    /// 手册相关部分；未知 tool 名不附错误手册。
+    #[test]
+    fn invoke_error_receipt_attaches_family_manual_section() {
+        let e = invoke_err_with_manual("exec", ErrorData::invalid_params("boom", None));
+        assert!(e.message.starts_with("boom"), "first part must keep the original error");
+        assert!(e.message.contains("## exec"), "second part must attach the manual section");
+        let (_, exec_desc) = guides::tool_entry("exec").unwrap();
+        assert!(e.message.contains(exec_desc), "second part must contain the original description");
+        let plain = invoke_err_with_manual("nonexistent", ErrorData::invalid_params("boom", None));
+        assert_eq!(plain.message, ErrorData::invalid_params("boom", None).message);
+    }
+
+    /// 任务书改动 1：gateway_invoke 未知 tool 名报错附三族目录并提示先查 card_guide。
+    #[test]
+    fn unknown_tool_error_lists_three_family_directory() {
+        let e = unknown_tool_error("nonsense");
+        assert!(e.message.contains("不认识工具名：'nonsense'"), e.message);
+        for marker in ["host_list", "session_open", "sftp_list", "card_guide", "gateway_invoke"] {
+            assert!(e.message.contains(marker), "directory missing {marker}: {}", e.message);
+        }
     }
 
     #[test]
