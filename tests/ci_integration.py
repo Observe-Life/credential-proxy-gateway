@@ -157,6 +157,7 @@ def t_register_and_list_cards():
     r = MCP.call("gateway_register_card", fixture_card())
     assert r.get("ok") is True, r
     cards = MCP.call("gateway_list_cards", {})
+    print("  [debug] list_cards raw:", json.dumps(cards, ensure_ascii=False)[:400])
     ids = {c["id"] for c in cards.get("cards", [])}
     assert "ci-fixture" in ids, ids
 
