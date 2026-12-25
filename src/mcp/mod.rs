@@ -77,7 +77,7 @@ fn err_to_mcp(e: ConnectorError) -> ErrorData {
 fn err_to_mcp_with_host_hint(e: ConnectorError) -> ErrorData {
     let mut d = err_to_mcp(e);
     if d.message.contains("no host with id") {
-        d.message.push_str("（host_id 必须是 host_list 返回的不透明哈希，不是别名。）");
+        d.message.to_mut().push_str("（host_id 必须是 host_list 返回的不透明哈希，不是别名。）");
     }
     d
 }
@@ -92,7 +92,7 @@ fn card_err_with_guide(
     d.message = format!(
         "{}\n\n—— 该卡片的完整说明（card_guide 查询参数 card=\"{}\"）——\n{}",
         d.message, card.id, guide
-    );
+    ).into();
     d
 }
 
