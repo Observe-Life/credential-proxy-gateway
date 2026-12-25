@@ -309,6 +309,27 @@ impl Vault {
         serde_json::from_slice(&bytes).map_err(|_| ConnectorError::internal("card unreadable"))
     }
 
+    /// 按卡名精确匹配查服务卡（设计 3.3：card_guide 的入参是卡片名字）。
+    /// 返回全部同名卡：通常 0 或 1 张；多于 1 张说明卡名重复，由调用方报歧义。
+    /// 无法解密的存量卡跳过（不因单张损坏卡阻塞按名查找）。
+    pub fn get_service_cards_by_name(&self, name: &str) -> Result<Vec<crate::gateway::ServiceCard>> {
+        self.card_table()?;
+        let ids: Vec<String> = {
+            let conn = self.lock_conn();
+            let mut stmt = conn.prepare("SELECT id FROM gateway_cards ORDER BY id")?;
+            stmt.query_map([], |row| row.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut matches = Vec::new();
+        for id in &ids {
+            if let Ok(card) = self.get_service_card(id) {
+                if card.name == name {
+                    matches.push(card);
+                }
+            }
+        }
+        Ok(matches)
+    }
+
     /// 卡片元数据列表。只说明凭据配了哪几个字段，绝不返回值。
     pub fn service_cards(&self) -> Result<Vec<serde_json::Value>> {
         self.card_table()?;
