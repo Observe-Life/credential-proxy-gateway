@@ -690,12 +690,11 @@ pub struct GatewayRun {
 pub struct GatewayInvokeRequest {
     /// 远程操作工具名（host_*/session_*/sftp_*/exec 等 23 项）。先 card_guide("ssh"/"sftp"/"session") 查手册再填。
     pub tool: String,
-    // 自由对象（设计 3.5）：schema 由 tests/ci_integration.py M1 白名单死锁为
-    // true/{}/{"type":"object"} 三形态、无其他任何键。此处禁加文档注释（/// 会
-    // 渲染成 description 键）、禁加 #[serde(default)]（会渲染成 default 键），
-    // 也禁换成带字段的 typed struct（渲染成 $ref）——任一都会使 M1 白名单即红。
-    // 因此 params 必填：漏传时走框架拒参，由 call_tool 兜底产出两段回执。
-    pub params: Value,
+    // 自由对象（任务书改动 1/设计 3.5）：类型用 BTreeMap 而不是裸 Value，让 schemars
+    // 渲染对象形 {"type":"object","additionalProperties":true}，不再是裸布尔 true
+    //（Hermes 对布尔 schema 调 .get() 会崩）。此处只用普通 // 注释：/// 会渲染出
+    // description 键、#[serde(default)] 会渲染出 default 键，都会被 M1 白名单判红。
+    pub params: std::collections::BTreeMap<String, Value>,
 }
 
 
@@ -890,7 +889,8 @@ impl McpServer {
         Parameters(req): Parameters<GatewayInvokeRequest>,
     ) -> Result<Json<CredentialResponse>, ErrorData> {
         if is_retired_tool(&req.tool) {
-            let outcome = self.invoke_dispatch(&req.tool, req.params).await;
+            let params = Value::Object(req.params.into_iter().collect());
+            let outcome = self.invoke_dispatch(&req.tool, params).await;
             return outcome
                 .map(|v| Json(CredentialResponse { result: v }))
                 .map_err(|e| invoke_err_with_manual(&req.tool, e));
@@ -1644,6 +1644,30 @@ mod tests {
         let dir_pos = e.message.find("host_list").unwrap();
         let roster_pos = e.message.find("当前名单").unwrap();
         assert!(dir_pos < roster_pos, "directory must precede the roster");
+    }
+
+    /// 任务书改动 1：gateway_invoke.params 必须是对象形 JSON Schema（不再是裸布尔
+    /// true，Hermes 客户端对 bool schema 调 .get() 崩）；键集合只允许 type 与
+    /// additionalProperties（description/default/$ref/properties/required 都算红）。
+    #[test]
+    fn gateway_invoke_params_schema_is_object_not_bare_bool() {
+        let mut router = McpServer::tool_router();
+        sanitize_tool_schemas_for_ai_clients(&mut router);
+        let invoke = router.get("gateway_invoke").expect("gateway_invoke registered");
+        let params = invoke
+            .input_schema
+            .get("properties")
+            .and_then(|p| p.get("params"))
+            .expect("params property missing");
+        assert!(params.is_object(), "params schema must be a JSON object, got {params}");
+        let obj = params.as_object().unwrap();
+        assert_eq!(obj.get("type").and_then(Value::as_str), Some("object"), "{params}");
+        assert!(
+            obj.keys().all(|k| k == "type" || k == "additionalProperties"),
+            "params schema has unexpected keys: {:?}",
+            obj.keys().collect::<Vec<_>>()
+        );
+        assert!(!params.is_boolean(), "params schema must not be a bare bool: {params}");
     }
 
     #[test]
