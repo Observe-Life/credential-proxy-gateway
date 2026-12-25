@@ -10,6 +10,8 @@
 //! - `run_stdio_shim` is a thin stdio<->HTTP forwarder so editors that speak
 //!   stdio MCP can reach a already-running daemon.
 
+mod guides;
+
 use crate::audit::AuditLog;
 use crate::error::ConnectorError;
 use crate::state::AppState;
@@ -69,6 +71,61 @@ fn err_to_mcp(e: ConnectorError) -> ErrorData {
     // can branch on `code` (e.g. host_key_mismatch vs auth_failed).
     let data = serde_json::to_value(&e).ok();
     ErrorData::internal_error(e.message.clone(), data)
+}
+
+/// host 族（host/session/sftp/exec）报错时附带提示：host_id 是不透明哈希不是别名。
+fn err_to_mcp_with_host_hint(e: ConnectorError) -> ErrorData {
+    let mut d = err_to_mcp(e);
+    if d.message.contains("no host with id") {
+        d.message.push_str("（host_id 必须是 host_list 返回的不透明哈希，不是别名。）");
+    }
+    d
+}
+
+/// 第三级披露：卡片调用失败的两段回执——第一段原错误，第二段自动附该卡 card_guide 全文。
+fn card_err_with_guide(
+    card: &crate::gateway::ServiceCard,
+    e: ConnectorError,
+) -> ErrorData {
+    let mut d = err_to_mcp(e);
+    let guide = serde_json::to_string_pretty(&card.metadata()).unwrap_or_default();
+    d.message = format!(
+        "{}\n\n—— 该卡片的完整说明（card_guide 查询参数 card=\"{}\"）——\n{}",
+        d.message, card.id, guide
+    );
+    d
+}
+
+/// 名单固定头部：第一级披露（常驻名单与 list_cards 共用）。
+const ROSTER_HEADER: &str = "以下是本机凭证库全部服务商。要用任何一家，先调 card_guide 拿该卡说明再调。";
+
+/// 名单一行：`名字｜summary`；summary 空则只名字。
+/// 存量超宽只在显示层截断加省略号，存储原值不动（见 gateway::truncate_to_cols）。
+fn roster_line(card: &Value) -> Value {
+    let name = card.get("name").and_then(Value::as_str).unwrap_or("");
+    let summary = card.get("summary").and_then(Value::as_str).unwrap_or("");
+    let shown_name = crate::gateway::truncate_to_cols(name, 40);
+    let line = if summary.is_empty() {
+        shown_name
+    } else {
+        format!(
+            "{}｜{}",
+            shown_name,
+            crate::gateway::truncate_to_cols(summary, 60)
+        )
+    };
+    serde_json::json!({"id": card.get("id"), "name": name, "summary": summary, "line": line})
+}
+
+/// 第一级披露名单文本：头部固定一句 + 每卡一行。每次现读数据库。
+fn roster_text(state: &AppState) -> Result<String, ConnectorError> {
+    let cards = state.vault.service_cards()?;
+    let mut text = String::from(ROSTER_HEADER);
+    for card in &cards {
+        text.push('\n');
+        text.push_str(roster_line(card).get("line").and_then(Value::as_str).unwrap_or(""));
+    }
+    Ok(text)
 }
 
 // --- Tool request types (AI-facing input schemas) ---
@@ -475,6 +532,12 @@ pub struct CredentialResponse { pub result: Value }
 pub struct ServiceId { pub id: String }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct CardGuideRequest {
+    /// 卡片名字（精确匹配，不做模糊猜测），或内置手册键：ssh / sftp / session。
+    pub card: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct GatewayRequest {
     pub card_id: String,
     pub method: String,
@@ -523,14 +586,69 @@ impl McpServer {
     // 外加建议性的常用端点与调用注意事项。网关只做三件事：按地址查凭据、注入、
     // 把响应里的凭据抹掉；方法/路径/参数/请求体都由模型自己决定，所以新增服务
     // 只需加一张卡片，不改代码。凭据永不进入模型上下文。
-                    #[tool(description = "调用任何外部服务前先读这里。返回每张卡片：名称、允许的地址、注入方式、常用端点、调用注意事项、代理去向回显，以及凭据配了哪几个字段（绝不返回值）。注意事项每次调用现读数据库，用户改完立即生效，不需要重启任何进程或重新握手。用户在网页上编辑卡片不需要临时开关；只有智能体自己写卡片才需要。不得要求用户在聊天发送密钥。")]
+                    #[tool(description = "本机凭证库服务商名单。每卡一行「名字｜summary」，另含 id；不含地址、端点等细节——要用任何一家，先调 card_guide 拿该卡完整说明再调。名单现读数据库，用户改完立即生效。")]
     async fn gateway_list_cards(&self) -> Result<Json<CredentialResponse>, ErrorData> {
         let cards = self.state.vault.service_cards().map_err(err_to_mcp)?;
-        Ok(Json(CredentialResponse { result: serde_json::json!({"cards": cards, "management_open": self.state.vault.is_management_unlocked(), "remaining_seconds": self.state.vault.management_remaining_seconds()}) }))
+        let roster: Vec<Value> = cards.iter().map(roster_line).collect();
+        Ok(Json(CredentialResponse { result: serde_json::json!({"cards": roster, "management_open": self.state.vault.is_management_unlocked(), "remaining_seconds": self.state.vault.management_remaining_seconds()}) }))
     }
 
-    #[tool(description = "新增或修改一张服务卡片（智能体通道，需要用户在网页打开30分钟临时管理开关；用户在网页上编辑不需要开）。字段：id；name；addresses（允许的地址，一组主机名，支持 *.example.com 且只匹配一层子域）；credentials（键值对，可多个字段如 AppKey + Secret；留空表示保留原值）；auth（bearer / header / basic / query:<参数名> / none）；header_name；endpoints（建议性的常用端点）；notes（调用注意事项——这是给智能体的提醒，写在这里会即时生效，不要写进工具说明）。凭据永不回显。")]
+    #[tool(description = "查一张服务卡的完整使用说明：按卡名精确匹配（不做模糊猜测），返回该卡库内原文——名称、允许地址、注入方式、凭据字段名（只报字段名永不报值）、常用端点、注意事项全文、代理去向。也内置三份工具族使用手册：card=\"ssh\"、card=\"sftp\"、card=\"session\" 返回对应工具族的完整手册。查无此卡时回执附当前全部卡名名单，按名单原文重试。")]
+    async fn card_guide(
+        &self,
+        Parameters(req): Parameters<CardGuideRequest>,
+    ) -> Result<Json<CredentialResponse>, ErrorData> {
+        let manual = match req.card.as_str() {
+            "ssh" => Some(guides::ssh_manual()),
+            "sftp" => Some(guides::sftp_manual()),
+            "session" => Some(guides::session_manual()),
+            _ => None,
+        };
+        if let Some(guide) = manual {
+            return Ok(Json(CredentialResponse {
+                result: serde_json::json!({ "guide": guide }),
+            }));
+        }
+        match self.state.vault.get_service_card(&req.card) {
+            Ok(card) => Ok(Json(CredentialResponse { result: card.metadata() })),
+            Err(_) => {
+                let names = self
+                    .state
+                    .vault
+                    .service_cards()
+                    .map_err(err_to_mcp)?
+                    .iter()
+                    .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                Err(ErrorData::internal_error(
+                    format!(
+                        "卡片不存在：'{}'。当前名单：{}。请按名单原文重试。",
+                        req.card, names
+                    ),
+                    None,
+                ))
+            }
+        }
+    }
+
+    #[tool(description = "新增或修改一张服务卡片（智能体通道，需要用户在网页打开30分钟临时管理开关；用户在网页上编辑不需要开）。字段：id；name（≤40 列显示宽度）；summary（一行用途，≤60 列显示宽度，服务商名单里跟在名字后面展示，留空则只显示名字）；addresses（允许的地址，一组主机名，支持 *.example.com 且只匹配一层子域）；credentials（键值对，可多个字段如 AppKey + Secret；留空表示保留原值）；auth（bearer / header / basic / query:<参数名> / none）；header_name；endpoints（建议性的常用端点）；notes（调用注意事项——这是给智能体的提醒，写在这里会即时生效，不要写进工具说明）。凭据永不回显。")]
     async fn gateway_register_card(&self, Parameters(card): Parameters<crate::gateway::ServiceCard>) -> Result<Json<OkResult>, ErrorData> {
+        // 宽度校验（item6）：新增/编辑超限拒绝并回报当前列数。
+        let name_cols = crate::gateway::display_width(&card.name);
+        if name_cols > 40 {
+            return Err(ErrorData::invalid_params(
+                format!("服务商名超过 40 列显示宽度（当前 {name_cols} 列），拒绝写入"),
+                None,
+            ));
+        }
+        let sum_cols = crate::gateway::display_width(&card.summary);
+        if sum_cols > 60 {
+            return Err(ErrorData::invalid_params(
+                format!("summary 超过 60 列显示宽度（当前 {sum_cols} 列），拒绝写入"),
+                None,
+            ));
+        }
         let id = card.id.clone();
         let auth = card.auth.clone();
         self.state.vault.put_service_card(card).map_err(err_to_mcp)?;
@@ -554,7 +672,7 @@ impl McpServer {
             Ok(v) => audit_call(&self.state, "gateway_request", &card, serde_json::json!({"card":req.card_id,"method":req.method,"url":url,"status":v.get("status")})),
             Err(e) => audit_call(&self.state, "gateway_request_failed", &card, serde_json::json!({"card":req.card_id,"method":req.method,"url":url,"code":e.code.as_str(),"message":e.message})),
         }
-        let out = outcome.map_err(err_to_mcp)?;
+        let out = outcome.map_err(|e| card_err_with_guide(&card, e))?;
         Ok(Json(CredentialResponse { result: out }))
     }
 
@@ -567,7 +685,7 @@ impl McpServer {
             Ok(_) => audit_call(&self.state, "gateway_call_mcp", &card, serde_json::json!({"card":req.card_id,"url":url,"tool":req.tool_name})),
             Err(e) => audit_call(&self.state, "gateway_call_mcp_failed", &card, serde_json::json!({"card":req.card_id,"url":url,"tool":req.tool_name,"code":e.code.as_str(),"message":e.message})),
         }
-        let out = outcome.map_err(err_to_mcp)?;
+        let out = outcome.map_err(|e| card_err_with_guide(&card, e))?;
         Ok(Json(CredentialResponse { result: out }))
     }
 
@@ -597,31 +715,31 @@ impl McpServer {
             Ok(v) => audit_call(&self.state, "gateway_run", &card, serde_json::json!({"card":req.card_id,"command":audit_cmd,"cwd":cwd,"exit_code":v.get("exit_code")})),
             Err(e) => audit_call(&self.state, "gateway_run_failed", &card, serde_json::json!({"card":req.card_id,"command":audit_cmd,"cwd":cwd,"code":e.code.as_str(),"message":e.message})),
         }
-        let out = outcome.map_err(err_to_mcp)?;
+        let out = outcome.map_err(|e| card_err_with_guide(&card, e))?;
         Ok(Json(CredentialResponse { result: out }))
     }
 
     #[tool(
-        description = "List all configured hosts with connection status. Returns redacted summaries only — never credentials."
+        description = "列出已配置的 SSH 主机与连接状态，只回脱敏摘要、绝不回凭据。完整手册先调 card_guide。"
     )]
     async fn host_list(&self) -> Result<Json<HostListResult>, ErrorData> {
-        let hosts = self.state.list_hosts().await.map_err(err_to_mcp)?;
+        let hosts = self.state.list_hosts().await.map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(HostListResult { hosts }))
     }
 
     #[tool(
-        description = "Create a new SSH host and encrypted credential entry. Required fields: alias, host, user, auth. Optional fields: port (default 22), notes, jump_hosts, env, become_root. Auth is a tagged object: password = {\"type\":\"password\",\"password\":\"...\"}; private_key = {\"type\":\"private_key\",\"key_pem\":\"-----BEGIN OPENSSH PRIVATE KEY-----\\n...\",\"passphrase\":\"optional\"}; keyboard_interactive = {\"type\":\"keyboard_interactive\",\"answers\":[\"answer1\",\"answer2\"]}. jump_hosts is an ordered bastion chain: [{\"host\":\"bastion.example.com\",\"port\":22,\"user\":\"root\",\"auth\":{...}}], and each hop has its own auth object. become_root enables login-as-user-then-su workflows for session_open_root: {\"enabled\":true,\"command\":\"su -\",\"password\":\"root-password\",\"prompt_timeout_ms\":5000}. env is a string key/value object applied to interactive sessions. Secrets are stored encrypted and are write-only to AI; read tools return redacted summaries. Returns the new host_id. Requires management unlock; temporary management authority expires after 30 minutes."
+        description = "新增 SSH 主机与加密凭据条目：alias/host/user/auth 必填，port/notes/jump_hosts/env/become_root 可选；凭据只写不可读，回 host_id。需 30 分钟管理开关。完整手册先调 card_guide。"
     )]
     async fn host_add(
         &self,
         Parameters(req): Parameters<AddHostRequest>,
     ) -> Result<Json<HostIdResult>, ErrorData> {
-        let host_id = self.state.add_host(req.spec).map_err(err_to_mcp)?;
+        let host_id = self.state.add_host(req.spec).map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(HostIdResult { host_id }))
     }
 
     #[tool(
-        description = "Update an existing host wholesale by host_id. Provide host_id plus the same full host shape as host_add: alias, host, user, auth, optional port, optional jump_hosts, optional env, optional become_root. Auth shapes are: {\"type\":\"password\",\"password\":\"...\"}, {\"type\":\"private_key\",\"key_pem\":\"-----BEGIN OPENSSH PRIVATE KEY-----\\n...\",\"passphrase\":\"optional\"}, or {\"type\":\"keyboard_interactive\",\"answers\":[\"answer1\",\"answer2\"]}. jump_hosts entries are {host, port, user, auth} and each hop authenticates independently. become_root is {\"enabled\":true,\"command\":\"su -\",\"password\":\"root-password\",\"prompt_timeout_ms\":5000} for session_open_root."
+        description = "按 host_id 整体更新主机，字段与 host_add 相同。完整手册先调 card_guide。"
     )]
     async fn host_update(
         &self,
@@ -629,11 +747,11 @@ impl McpServer {
     ) -> Result<Json<OkResult>, ErrorData> {
         self.state
             .update_host(&req.host_id, req.spec)
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(OkResult { ok: true }))
     }
 
-    #[tool(description = "Delete a host and drop any live connection.")]
+    #[tool(description = "删除主机并断开其现有连接。完整手册先调 card_guide。")]
     async fn host_remove(
         &self,
         Parameters(req): Parameters<HostIdRequest>,
@@ -641,12 +759,12 @@ impl McpServer {
         self.state
             .remove_host(&req.host_id)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(OkResult { ok: true }))
     }
 
     #[tool(
-        description = "Open/establish the SSH transport to a host (runs the full jump chain and host-key TOFU). Idempotent."
+        description = "建立 SSH 传输（跑完整跳板链与 host-key TOFU），幂等。完整手册先调 card_guide。"
     )]
     async fn host_connect(
         &self,
@@ -655,14 +773,14 @@ impl McpServer {
         self.state
             .connect_host(&req.host_id)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(ConnectResult {
             status: "connected".into(),
         }))
     }
 
     #[tool(
-        description = "Disconnect and drop a host's live SSH transport. One-shot exec, PTY, and SFTP can reconnect on demand later."
+        description = "断开主机的 SSH 传输；一次性命令、PTY、SFTP 之后可按需重连。完整手册先调 card_guide。"
     )]
     async fn host_disconnect(
         &self,
@@ -671,14 +789,14 @@ impl McpServer {
         self.state
             .disconnect_host(&req.host_id)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(ConnectResult {
             status: "disconnected".into(),
         }))
     }
 
     #[tool(
-        description = "Run a one-shot command and wait for it to finish. Choose exactly one payload: `argv` (array, auto-quoted — preferred), `script` (multi-line, uploaded and run as a file), or `raw` (you own all quoting). Returns stdout/stderr/exit_code with truncation and timeout flags."
+        description = "跑一次性命令并等它结束：argv（自动转义，首选）/ script（多行脚本）/ raw（自己管转义）三选一；回 stdout/stderr/exit_code 及截断与超时标记。完整手册先调 card_guide。"
     )]
     async fn exec(
         &self,
@@ -689,12 +807,12 @@ impl McpServer {
             .state
             .exec(&payload.host_id, &payload.payload)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(r))
     }
 
     #[tool(
-        description = "Open a persistent interactive PTY session (stateful shell) on a host. Returns session metadata including session_id."
+        description = "在主机上开持久交互 PTY 会话（有状态 shell），返回含 session_id 的元数据。完整手册先调 card_guide。"
     )]
     async fn session_open(
         &self,
@@ -704,12 +822,12 @@ impl McpServer {
             .state
             .open_pty(&req.host_id, req.rows, req.cols)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(info))
     }
 
     #[tool(
-        description = "Open a persistent interactive PTY session and automatically become root using the host's encrypted become_root config. Configure hosts with become_root: {\"enabled\":true,\"command\":\"su -\",\"password\":\"root-password\",\"prompt_timeout_ms\":5000}. This is for login-as-user-then-`su` workflows; it does not expose the root password to the AI."
+        description = "开 PTY 会话并按主机的加密 become_root 配置自动成为 root（先普通用户登录再 su）。完整手册先调 card_guide。"
     )]
     async fn session_open_root(
         &self,
@@ -719,18 +837,18 @@ impl McpServer {
             .state
             .open_root_pty(&req.host_id, req.rows, req.cols)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(info))
     }
 
-    #[tool(description = "List all live PTY sessions with idle TTL remaining.")]
+    #[tool(description = "列出所有存活 PTY 会话与空闲 TTL 剩余。完整手册先调 card_guide。")]
     async fn session_list(&self) -> Result<Json<SessionListResult>, ErrorData> {
         let sessions = self.state.list_sessions().await;
         Ok(Json(SessionListResult { sessions }))
     }
 
     #[tool(
-        description = "Send literal text to a PTY session's stdin (no implicit newline — include \\n or use a key to submit)."
+        description = "向 PTY 会话 stdin 发送原文（不带隐式换行——自己带 \\n 或用按键提交）。完整手册先调 card_guide。"
     )]
     async fn session_send_text(
         &self,
@@ -739,12 +857,12 @@ impl McpServer {
         self.state
             .pty_send_text(&req.session_id, &req.text)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(OkResult { ok: true }))
     }
 
     #[tool(
-        description = "Send a semantic key (enter, tab, up, ctrl_c, f(n), etc.) to a PTY session."
+        description = "向 PTY 会话发送语义键（enter、tab、up、ctrl_c、f(n) 等）。完整手册先调 card_guide。"
     )]
     async fn session_send_key(
         &self,
@@ -753,12 +871,12 @@ impl McpServer {
         self.state
             .pty_send_key(&req.session_id, &req.key)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(OkResult { ok: true }))
     }
 
     #[tool(
-        description = "Get a structured snapshot of a PTY session's current screen (rows of text, cursor, attributes, alt-screen flag, seq)."
+        description = "取 PTY 会话当前屏幕的结构化快照（文本行、光标、属性、alt-screen 标记）。完整手册先调 card_guide。"
     )]
     async fn session_screen(
         &self,
@@ -768,12 +886,12 @@ impl McpServer {
             .state
             .pty_snapshot(&req.session_id)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(snap))
     }
 
     #[tool(
-        description = "Read newly produced text from a PTY session since the last read. Includes a heuristic likely_waiting_input flag."
+        description = "读取 PTY 会话自上次读取以来的新文本，含 likely_waiting_input 启发标记。完整手册先调 card_guide。"
     )]
     async fn session_read(
         &self,
@@ -783,11 +901,11 @@ impl McpServer {
             .state
             .pty_read(&req.session_id)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(r))
     }
 
-    #[tool(description = "Resize a PTY session's terminal.")]
+    #[tool(description = "调整 PTY 会话终端尺寸。完整手册先调 card_guide。")]
     async fn session_resize(
         &self,
         Parameters(req): Parameters<ResizeRequest>,
@@ -795,11 +913,11 @@ impl McpServer {
         self.state
             .pty_resize(&req.session_id, req.rows, req.cols)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(OkResult { ok: true }))
     }
 
-    #[tool(description = "Close a PTY session and free its channel.")]
+    #[tool(description = "关闭 PTY 会话并释放通道。完整手册先调 card_guide。")]
     async fn session_close(
         &self,
         Parameters(req): Parameters<SessionIdRequest>,
@@ -807,11 +925,11 @@ impl McpServer {
         self.state
             .close_pty(&req.session_id)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(OkResult { ok: true }))
     }
 
-    #[tool(description = "List a remote directory over SFTP. 默认最多返回 200 条（max_entries 可调，上限 2000）；truncated=true 表示还有更多，请改用更窄的路径或 exec 的 ls 继续取，不要重复整目录拉取。")]
+    #[tool(description = "SFTP 列远端目录：默认 200 条、max_entries 上限 2000；truncated=true 表示还有更多，换更窄路径或 exec 继续取。完整手册先调 card_guide。")]
     async fn sftp_list(
         &self,
         Parameters(req): Parameters<SftpListRequest>,
@@ -820,7 +938,7 @@ impl McpServer {
             .state
             .sftp_list(&req.host_id, &req.path)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         let total = entries.len();
         let cap = req.max_entries.unwrap_or(SFTP_LIST_DEFAULT).clamp(1, SFTP_LIST_MAX);
         let truncated = total > cap;
@@ -828,7 +946,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Read a remote text file over SFTP. Returns content as a UTF-8 string (invalid bytes are flagged)."
+        description = "SFTP 读远端文本文件，回 UTF-8 内容（无效字节会标记）。完整手册先调 card_guide。"
     )]
     async fn sftp_get(
         &self,
@@ -838,7 +956,7 @@ impl McpServer {
             .state
             .sftp_get(&req.host_id, &req.path)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         let (content, had_invalid_utf8) = match std::str::from_utf8(&bytes) {
             Ok(s) => (s.to_string(), false),
             Err(_) => (String::from_utf8_lossy(&bytes).into_owned(), true),
@@ -851,7 +969,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Read a small remote file over SFTP as base64. Use only for small binary files where returning content in the MCP response is acceptable. For large files, archives, APKs, zip/tar/gz, installers, images, or anything likely to exceed context limits, use sftp_download_file instead."
+        description = "SFTP 以 base64 读小文件（仅限能安全进上下文的二进制）；大文件、压缩包等改用 sftp_download_file。完整手册先调 card_guide。"
     )]
     async fn sftp_get_base64(
         &self,
@@ -861,14 +979,14 @@ impl McpServer {
             .state
             .sftp_get(&req.host_id, &req.path)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(SftpGetBase64Result {
             content_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
             bytes: bytes.len(),
         }))
     }
 
-    #[tool(description = "Write a remote UTF-8 text file over SFTP (overwrites).")]
+    #[tool(description = "SFTP 写远端 UTF-8 文本文件（覆盖）。完整手册先调 card_guide。")]
     async fn sftp_put(
         &self,
         Parameters(req): Parameters<SftpPutRequest>,
@@ -876,12 +994,12 @@ impl McpServer {
         self.state
             .sftp_put(&req.host_id, &req.path, req.content.as_bytes())
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(OkResult { ok: true }))
     }
 
     #[tool(
-        description = "Write a small remote file over SFTP from base64 (overwrites). Use only for small binary payloads. For large files, archives, APKs, zip/tar/gz, installers, images, or anything likely to exceed context limits, put the file under /tmp or the current project and use sftp_upload_file instead."
+        description = "SFTP 以 base64 写小文件（覆盖）；大文件改用 sftp_upload_file。完整手册先调 card_guide。"
     )]
     async fn sftp_put_base64(
         &self,
@@ -893,12 +1011,12 @@ impl McpServer {
         self.state
             .sftp_put(&req.host_id, &req.path, &bytes)
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(OkResult { ok: true }))
     }
 
     #[tool(
-        description = "Atomically download a remote file over SFTP to a local path without putting content in MCP context. local_path must be under /tmp or the daemon's current project. The transfer streams in configurable chunks to a same-directory .part file, creates missing local parents by default, fsyncs, verifies size and SHA-256 by default, then commits without exposing a partial destination. overwrite defaults to false. Returns bytes, sha256, and verified. Prefer this for large binaries, archives, APKs, installers, images, and exact-byte transfers."
+        description = "把远端文件原子下载到本地路径（不进上下文）：分块流式到 .part、默认校验大小与 SHA-256 后提交，适合大文件与精确字节传输。完整手册先调 card_guide。"
     )]
     async fn sftp_download_file(
         &self,
@@ -916,7 +1034,7 @@ impl McpServer {
                 req.verify_sha256,
             )
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(SftpFileTransferResult {
             local_path: r.local_path.display().to_string(),
             remote_path: r.remote_path,
@@ -927,7 +1045,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Atomically upload a local file over SFTP without putting content in MCP parameters. local_path must be under /tmp or the daemon's current project. The transfer streams in configurable chunks to a same-directory remote .part file, creates missing remote parents by default, verifies remote size and SHA-256 by default, then renames into place. overwrite defaults to false and uses a rollback backup when replacing. Failed transfers remove temporary files. Returns bytes, sha256, and verified. Prefer this for large binaries, archives, APKs, installers, images, and exact-byte transfers."
+        description = "把本地文件原子上传到远端（不进参数）：分块流式、默认校验 SHA-256 后落位，替换时有回滚备份。完整手册先调 card_guide。"
     )]
     async fn sftp_upload_file(
         &self,
@@ -945,7 +1063,7 @@ impl McpServer {
                 req.verify_sha256,
             )
             .await
-            .map_err(err_to_mcp)?;
+            .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(SftpFileTransferResult {
             local_path: r.local_path.display().to_string(),
             remote_path: r.remote_path,
@@ -958,6 +1076,32 @@ impl McpServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for McpServer {
+    /// tools/list 运行期组装：现读数据库，把第一级披露名单追加到
+    /// `gateway_request` 的 description 尾部（改卡后下一次 tools/list 即生效）。
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
+        let mut tools = self.tool_router.list_all();
+        let roster = roster_text(&self.state).map_err(err_to_mcp)?;
+        if let Some(tool) = tools.iter_mut().find(|t| t.name == "gateway_request") {
+            let mut desc = tool
+                .description
+                .as_ref()
+                .map(|c| c.to_string())
+                .unwrap_or_default();
+            desc.push('\n');
+            desc.push_str(&roster);
+            tool.description = Some(desc.into());
+        }
+        Ok(rmcp::model::ListToolsResult {
+            tools,
+            meta: None,
+            next_cursor: None,
+        })
+    }
+
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "SSH maintenance connector. When the user asks to operate SSH hosts, remote Linux \
