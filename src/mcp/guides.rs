@@ -67,30 +67,55 @@ pub fn sftp_manual() -> String {
 mod tests {
     use super::*;
 
+    /// 手册组装的结构校验：条目标题与原文相邻、按族隔离。
+    /// 常量内容本身的防漂移由 tests/ssh_descriptions_baseline.json（Python CI 对照）承担，
+    /// 这里不再做「包含本文件常量」的自证断言。
     #[test]
-    fn manuals_keep_full_original_descriptions() {
-        assert!(ssh_manual().contains(HOST_LIST_DESC), "host_list 原文缺失");
-        assert!(ssh_manual().contains(HOST_ADD_DESC), "host_add 原文缺失");
-        assert!(ssh_manual().contains(HOST_UPDATE_DESC), "host_update 原文缺失");
-        assert!(ssh_manual().contains(HOST_REMOVE_DESC), "host_remove 原文缺失");
-        assert!(ssh_manual().contains(HOST_CONNECT_DESC), "host_connect 原文缺失");
-        assert!(ssh_manual().contains(HOST_DISCONNECT_DESC), "host_disconnect 原文缺失");
-        assert!(ssh_manual().contains(EXEC_DESC), "exec 原文缺失");
-        assert!(session_manual().contains(SESSION_OPEN_DESC), "session_open 原文缺失");
-        assert!(session_manual().contains(SESSION_OPEN_ROOT_DESC), "session_open_root 原文缺失");
-        assert!(session_manual().contains(SESSION_LIST_DESC), "session_list 原文缺失");
-        assert!(session_manual().contains(SESSION_SEND_TEXT_DESC), "session_send_text 原文缺失");
-        assert!(session_manual().contains(SESSION_SEND_KEY_DESC), "session_send_key 原文缺失");
-        assert!(session_manual().contains(SESSION_SCREEN_DESC), "session_screen 原文缺失");
-        assert!(session_manual().contains(SESSION_READ_DESC), "session_read 原文缺失");
-        assert!(session_manual().contains(SESSION_RESIZE_DESC), "session_resize 原文缺失");
-        assert!(session_manual().contains(SESSION_CLOSE_DESC), "session_close 原文缺失");
-        assert!(sftp_manual().contains(SFTP_LIST_DESC), "sftp_list 原文缺失");
-        assert!(sftp_manual().contains(SFTP_GET_DESC), "sftp_get 原文缺失");
-        assert!(sftp_manual().contains(SFTP_GET_BASE64_DESC), "sftp_get_base64 原文缺失");
-        assert!(sftp_manual().contains(SFTP_PUT_DESC), "sftp_put 原文缺失");
-        assert!(sftp_manual().contains(SFTP_PUT_BASE64_DESC), "sftp_put_base64 原文缺失");
-        assert!(sftp_manual().contains(SFTP_DOWNLOAD_FILE_DESC), "sftp_download_file 原文缺失");
-        assert!(sftp_manual().contains(SFTP_UPLOAD_FILE_DESC), "sftp_upload_file 原文缺失");
+    fn manuals_are_scoped_and_assembled() {
+        let ssh_sections = [
+            ("host_list", HOST_LIST_DESC),
+            ("host_add", HOST_ADD_DESC),
+            ("host_update", HOST_UPDATE_DESC),
+            ("host_remove", HOST_REMOVE_DESC),
+            ("host_connect", HOST_CONNECT_DESC),
+            ("host_disconnect", HOST_DISCONNECT_DESC),
+            ("exec", EXEC_DESC),
+        ];
+        let session_sections = [
+            ("session_open", SESSION_OPEN_DESC),
+            ("session_open_root", SESSION_OPEN_ROOT_DESC),
+            ("session_list", SESSION_LIST_DESC),
+            ("session_send_text", SESSION_SEND_TEXT_DESC),
+            ("session_send_key", SESSION_SEND_KEY_DESC),
+            ("session_screen", SESSION_SCREEN_DESC),
+            ("session_read", SESSION_READ_DESC),
+            ("session_resize", SESSION_RESIZE_DESC),
+            ("session_close", SESSION_CLOSE_DESC),
+        ];
+        let sftp_sections = [
+            ("sftp_list", SFTP_LIST_DESC),
+            ("sftp_get", SFTP_GET_DESC),
+            ("sftp_get_base64", SFTP_GET_BASE64_DESC),
+            ("sftp_put", SFTP_PUT_DESC),
+            ("sftp_put_base64", SFTP_PUT_BASE64_DESC),
+            ("sftp_download_file", SFTP_DOWNLOAD_FILE_DESC),
+            ("sftp_upload_file", SFTP_UPLOAD_FILE_DESC),
+        ];
+        let ssh = ssh_manual();
+        let session = session_manual();
+        let sftp = sftp_manual();
+        for (title, desc) in ssh_sections {
+            assert!(ssh.contains(&format!("## {title}\n\n{desc}")), "ssh 手册缺 {title} 段");
+        }
+        for (title, desc) in session_sections {
+            assert!(session.contains(&format!("## {title}\n\n{desc}")), "session 手册缺 {title} 段");
+        }
+        for (title, desc) in sftp_sections {
+            assert!(sftp.contains(&format!("## {title}\n\n{desc}")), "sftp 手册缺 {title} 段");
+        }
+        // 族隔离：各手册不得混入其他族的原文
+        assert!(!ssh.contains(SESSION_OPEN_DESC) && !ssh.contains(SFTP_GET_DESC));
+        assert!(!session.contains(EXEC_DESC) && !session.contains(SFTP_GET_DESC));
+        assert!(!sftp.contains(EXEC_DESC) && !sftp.contains(SESSION_OPEN_DESC));
     }
 }
