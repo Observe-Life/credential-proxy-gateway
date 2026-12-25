@@ -26,7 +26,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 /// 一切长度限制的计量口径：显示宽度（列）。全角计 2 列、半角计 1 列，
 /// 算法与 Rust `unicode-width` 一致；模糊宽度字符计 1 列、emoji 计 2 列。
@@ -34,25 +34,54 @@ pub fn display_width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
-/// 名单拼接时的截断：超限时按列截断并加省略号（省略号计 1 列），
-/// 保证总列数不超上限。只用于显示，存储原值不动。
-pub fn truncate_to_cols(s: &str, max_cols: usize) -> String {
-    if UnicodeWidthStr::width(s) <= max_cols {
-        return s.to_string();
+/// 键归一化（任务书 3.4）：注册查重与运行时查卡/查主机必须共用同一函数。
+/// trim 首尾空白 + NFKC 的 std 近似：全角 ASCII 区 U+FF01..=U+FF5E 折成半角，
+/// 全角空格 U+3000 折成普通空格后再 trim 首尾。
+/// 局限：未引入 unicode-normalization（任务书禁装依赖），其他兼容分解
+/// （如 ㈱、①、组合字符序列）不视为等价；将来换真 NFKC 只改这一处。
+pub fn normalize_key(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if ('\u{FF01}'..='\u{FF5E}').contains(&c) {
+                char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+            } else if c == '\u{3000}' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// 服务商名与主机标签共用的注册闸（任务书 3.2/3.3）：禁空名、首尾空白、
+/// 危险字符（引号、反斜杠、正斜杠、竖线、控制符）；允许内部空格、全角括号、
+/// 汉字；显示宽度超过 max_cols 注册即拒（名单不再截断显示）。
+pub fn validate_key_label(raw: &str, max_cols: usize, what: &str) -> Result<()> {
+    if raw.trim().is_empty() {
+        return Err(bad(&format!("{what}不能为空")));
     }
-    let budget = max_cols.saturating_sub(1); // 给省略号留 1 列
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in s.chars() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + cw > budget {
-            break;
-        }
-        used += cw;
-        out.push(ch);
+    if raw != raw.trim() {
+        return Err(bad(&format!("{what}首尾不能有空白")));
     }
-    out.push('…');
-    out
+    let normalized = normalize_key(raw);
+    if normalized.chars().any(|c| c.is_control())
+        || normalized
+            .chars()
+            .any(|c| matches!(c, '\'' | '"' | '\\' | '/' | '|'))
+    {
+        return Err(bad(&format!(
+            "{what}不能包含引号、反斜杠、正斜杠、竖线或控制符"
+        )));
+    }
+    let cols = display_width(raw);
+    if cols > max_cols {
+        return Err(bad(&format!(
+            "{what}超过 {max_cols} 列显示宽度（当前 {cols} 列），拒绝写入"
+        )));
+    }
+    Ok(())
 }
 
 /// 短于这个长度的凭据不做替换，否则会把正文里的普通词误伤。
@@ -165,6 +194,17 @@ impl ServiceCard {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
             return Err(bad("卡片编号只能用字母、数字、下划线或短横线，且不超过 64 字符"));
+        }
+        validate_key_label(&self.name, 40, "服务商名")?;
+        let name_key = normalize_key(&self.name);
+        if matches!(name_key.as_str(), "ssh" | "sftp" | "session") {
+            return Err(bad("服务商名不能使用内置手册键 ssh/sftp/session，请换一个名字"));
+        }
+        let sum_cols = display_width(&self.summary);
+        if sum_cols > 60 {
+            return Err(bad(&format!(
+                "summary 超过 60 列显示宽度（当前 {sum_cols} 列），拒绝写入"
+            )));
         }
         // 允许为空：本地命令类不需要地址。为空时任何 HTTP 目标都会被拒，是安全方向。
         // 服务方网址只填一个：这是调用时直接取用的入口，也是凭据可去的边界。
@@ -966,15 +1006,63 @@ mod tests {
     }
 
     #[test]
-    fn truncation_keeps_original_value_displayed_shortened() {
-        // 截断加省略号后不超列数上限；存储语义由调用方保证（只截显示）。
-        let long = format!("超长存量卡名字需要超过四十列的阈值呀{}", "X".repeat(30));
-        assert!(display_width(&long) > 40);
-        let shown = truncate_to_cols(&long, 40);
-        assert!(display_width(&shown) <= 40);
-        assert!(shown.ends_with('…'));
-        assert!(shown.starts_with("超长存量"));
-        assert_eq!(truncate_to_cols("abc", 10), "abc"); // 不超限原样返回
+    fn normalize_key_folds_fullwidth_ascii_and_trims() {
+        // 任务书 3.4：trim 首尾空白 + 近似 NFKC（全角 ASCII 折半、全角空格折半）。
+        assert_eq!(normalize_key("  豆包搜索（国内版） "), "豆包搜索(国内版)");
+        assert_eq!(normalize_key("Gitee 码云"), "Gitee 码云");
+        assert_eq!(normalize_key("ＧitHub"), "GitHub");
+        assert_eq!(normalize_key("\u{3000}abc\u{3000}"), "abc");
+    }
+
+    #[test]
+    fn name_gate_rejects_bad_names_and_allows_existing_forms() {
+        // 任务书 3.2：禁空名、首尾空白、引号/反斜杠/正斜杠/竖线/控制符；
+        // 允许内部空格、全角括号、汉字（存量 11 张按原样必须全过）。
+        for bad_name in [
+            "", "   ", " 前导空格", "尾随空格 ", "a/b", "a\\b", "a|b", "a｜b",
+            "a'b", "a\"b", "a\nb", "a\u{0}b",
+        ] {
+            assert!(
+                validate_key_label(bad_name, 40, "服务商名").is_err(),
+                "must reject bad name {bad_name:?}"
+            );
+        }
+        for ok_name in [
+            "豆包搜索（国内版）", "Gitee 码云", "Exa搜索", "MinerU文档解析", "CI 全角（括号）卡",
+        ] {
+            assert!(
+                validate_key_label(ok_name, 40, "服务商名").is_ok(),
+                "must accept name {ok_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn existing_production_card_names_all_pass_gate() {
+        // 存量 11 张生产卡名（2026-12-26 评审现读）必须全部过名称闸。
+        for name in [
+            "MinerU文档解析", "Server酱通知", "Cloudflare", "Dify", "豆包搜索（国内版）",
+            "Exa搜索", "谷歌Gemini官方免费API", "Gitee 码云", "GitHub", "Supabase",
+            "微信公众号文章",
+        ] {
+            assert!(
+                validate_key_label(name, 40, "服务商名").is_ok(),
+                "existing production card name rejected: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn name_gate_rejects_over_40_cols() {
+        // 任务书 3.2：40 列上限保留，超限从"名单截断显示"改为注册即拒。
+        let at_limit = "这".repeat(20); // 40 列
+        assert!(validate_key_label(&at_limit, 40, "服务商名").is_ok());
+        let too_wide = "这".repeat(21); // 42 列
+        let e = validate_key_label(&too_wide, 40, "服务商名").unwrap_err();
+        assert!(e.message.contains("40") && e.message.contains("42"), "{}", e.message);
+        let mut c = card();
+        c.name = "ssh".into();
+        assert!(c.validate().is_err(), "内置手册键不允许作卡名");
     }
 
     #[test]

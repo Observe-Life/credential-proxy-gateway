@@ -19,7 +19,7 @@ use crate::types::{ExecPayload, HostSpec, KeyName};
 use base64::Engine;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{JsonObject, ServerCapabilities, ServerInfo};
+use rmcp::model::{CallToolResult, Content, JsonObject, ServerCapabilities, ServerInfo};
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -73,13 +73,35 @@ fn err_to_mcp(e: ConnectorError) -> ErrorData {
     ErrorData::internal_error(e.message.clone(), data)
 }
 
-/// host 族（host/session/sftp/exec）报错时附带提示：host_id 是不透明哈希不是别名。
+/// host 族（host/session/sftp/exec）报错：任务书 3.3 后 host_id 可填标签或哈希，
+/// 「必须是哈希不是别名」的旧提示作废；提示与当前主机名单由 call_tool 出口的
+/// finish_tool_error 统一补上（任务书 3.6）。
 fn err_to_mcp_with_host_hint(e: ConnectorError) -> ErrorData {
-    let mut d = err_to_mcp(e);
-    if d.message.contains("no host with id") {
-        d.message.to_mut().push_str("（host_id 必须是 host_list 返回的不透明哈希，不是别名。）");
-    }
-    d
+    err_to_mcp(e)
+}
+
+/// 任务书改动 2：业务错一律走 MCP 工具结果 isError:true 通道。
+/// MCP 规范原话：任意工具起源的错误 SHOULD 在 result 对象内以 isError:true 报告，
+/// 不作 MCP 协议级错误（否则模型看不到错误也无法自纠）；OpenMausBot 会丢弃
+/// JSON-RPC error 原文，Hermes 两通道都能读。isError 通道没有结构化附件位，
+/// 错误码印在正文首行（如 `[auth_failed] …`），优先取 data.code，无则用 rmcp 码名。
+fn tool_error_result(e: ErrorData) -> CallToolResult {
+    let code = e
+        .data
+        .as_ref()
+        .and_then(|d| d.get("code"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| match e.code.0 {
+            -32700 => "parse_error".to_string(),
+            -32600 => "invalid_request".to_string(),
+            -32601 => "method_not_found".to_string(),
+            -32602 => "invalid_params".to_string(),
+            -32603 => "internal_error".to_string(),
+            other => format!("rpc_error_{other}"),
+        });
+    let text = format!("[{code}] {}", e.message);
+    CallToolResult::error(vec![Content::text(text)])
 }
 
 /// 第三级披露：卡片调用失败的两段回执——第一段原错误，第二段自动附该卡 card_guide 全文。
@@ -132,7 +154,7 @@ fn unknown_tool_error(tool: &str, roster: &str) -> ErrorData {
          当前名单（第一级披露，卡行与能力行）：\n{roster}",
         tool_directory_text(),
     );
-    ErrorData::invalid_params(msg, None)
+    ErrorData::invalid_params(msg, Some(serde_json::json!({"code": "unknown_tool"})))
 }
 
 /// 第三级披露：gateway_invoke 失败回执两段——第一段原错误，第二段附该工具所在族
@@ -157,7 +179,7 @@ fn retired_tool_rejection(tool: &str) -> ErrorData {
         "该工具已收进 gateway_invoke（用法：先 card_guide(\"ssh\"/\"sftp\"/\"session\") 查手册，再 gateway_invoke{{tool, params}}）。\n\
          \n—— {family} 族手册全文（card_guide(\"{family}\") 可随时重查）——\n{manual}",
     );
-    ErrorData::invalid_params(msg, None)
+    ErrorData::invalid_params(msg, Some(serde_json::json!({"code": "tool_retired"})))
 }
 
 /// 拍板二（阻断-4 甲案）：参数解析失败也要给两段回执的卡片调用工具面。
@@ -201,19 +223,14 @@ fn is_retired_tool(name: &str) -> bool {
 }
 
 /// 名单一行：`名字｜summary`；summary 空则只名字。
-/// 存量超宽只在显示层截断加省略号，存储原值不动（见 gateway::truncate_to_cols）。
+/// 任务书 3.2：名单显示端取消 `…` 截断，直接全名（超限名在注册闸即拒）。
 fn roster_line(card: &Value) -> Value {
     let name = card.get("name").and_then(Value::as_str).unwrap_or("");
     let summary = card.get("summary").and_then(Value::as_str).unwrap_or("");
-    let shown_name = crate::gateway::truncate_to_cols(name, 40);
     let line = if summary.is_empty() {
-        shown_name
+        name.to_string()
     } else {
-        format!(
-            "{}｜{}",
-            shown_name,
-            crate::gateway::truncate_to_cols(summary, 60)
-        )
+        format!("{}｜{}", name, summary)
     };
     serde_json::json!({"id": card.get("id"), "name": name, "summary": summary, "line": line})
 }
@@ -644,6 +661,7 @@ pub struct CardGuideRequest {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct GatewayRequest {
+    /// 卡片名称（名单里的名字原样填入）
     pub card_id: String,
     pub method: String,
     /// 完整网址。留空则用卡片里登记的"服务方网址"。
@@ -654,6 +672,7 @@ pub struct GatewayRequest {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct GatewayCallMcp {
+    /// 卡片名称（名单里的名字原样填入）
     pub card_id: String,
     /// 完整 MCP 端点。留空则用卡片里登记的"服务方网址"。
     #[serde(default)] pub url: String,
@@ -664,6 +683,7 @@ pub struct GatewayCallMcp {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct GatewayRun {
+    /// 卡片名称（名单里的名字原样填入）
     pub card_id: String,
     /// 旧字段：按空格和引号切分、不经过 shell；含管道等 shell 语法会被拒绝并指路。与 argv/raw/script 互斥。
     #[serde(default)]
@@ -698,6 +718,115 @@ pub struct GatewayInvokeRequest {
 }
 
 
+/// 服务卡片/主机名称键的服务端解析辅助（任务书 3.1/3.3/3.6）。
+impl McpServer {
+    /// 卡片找不到：正文带当前完整名单（卡名 + 能力键），走 call_tool 的 isError 出口。
+    fn card_not_found_error(&self, key: &str) -> ErrorData {
+        let names = self
+            .state
+            .vault
+            .service_cards()
+            .map(|cards| {
+                cards
+                    .iter()
+                    .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_else(|e| format!("[名单暂不可用：{}]", e.message));
+        ErrorData::internal_error(
+            format!("卡片不存在：'{}'。当前名单：{}。能力键：{}。请按名单原文重试。", key, names, CAPABILITY_KEYS.join("、")),
+            Some(serde_json::json!({"code": "card_not_found"})),
+        )
+    }
+
+    /// 同名多卡（存量异常）歧义报错，附标识（与 card_guide 同口径）。
+    fn duplicate_card_error(&self, key: &str, ids: &str) -> ErrorData {
+        ErrorData::internal_error(
+            format!("卡名 '{}' 重复（ids: {}）。请在网页改名后再用卡名查询，重名期间无法唯一命中。", key, ids),
+            Some(serde_json::json!({"code": "card_name_duplicate"})),
+        )
+    }
+
+    /// 任务书 3.1：先按归一化名称找卡，查不到再按内部标识兜底（兜底不宣传）。
+    fn resolve_card_for_call(&self, key: &str) -> Result<crate::gateway::ServiceCard, ErrorData> {
+        let matches = self.state.vault.get_service_cards_by_name(key).map_err(err_to_mcp)?;
+        if matches.len() == 1 {
+            return Ok(matches.into_iter().next().unwrap());
+        }
+        if matches.len() > 1 {
+            let ids = matches.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(",");
+            return Err(self.duplicate_card_error(key, &ids));
+        }
+        match self.state.vault.find_service_card(key).map_err(err_to_mcp)? {
+            Some(card) => Ok(card),
+            None => Err(self.card_not_found_error(key)),
+        }
+    }
+
+    /// 任务书 3.3：host_id 先按主机标签（归一化同口径），查不到再按哈希兜底；
+    /// 审计/会话/连接池内部用的仍是解析后的哈希。
+    async fn resolve_host_key(&self, key: &str) -> Result<String, ErrorData> {
+        let key_norm = crate::gateway::normalize_key(key);
+        let hosts = self.state.vault.list_host_configs().map_err(err_to_mcp)?;
+        let matches: Vec<&crate::types::HostConfig> = hosts
+            .iter()
+            .filter(|h| crate::gateway::normalize_key(&h.alias) == key_norm)
+            .collect();
+        if matches.len() == 1 {
+            return Ok(matches[0].id.clone());
+        }
+        if matches.len() > 1 {
+            let ids = matches.iter().map(|h| h.id.as_str()).collect::<Vec<_>>().join(",");
+            return Err(ErrorData::invalid_params(
+                format!("主机标签 '{}' 重复（ids: {}）。请按主机名单中的哈希调用。", key, ids),
+                Some(serde_json::json!({"code": "host_label_duplicate"})),
+            ));
+        }
+        if hosts.iter().any(|h| h.id == key) {
+            return Ok(key.to_string());
+        }
+        Err(err_to_mcp(ConnectorError::host_not_found(key)))
+    }
+
+    /// 当前完整主机名单：每行 `标签（哈希）`（任务书 3.3 列表行口径）。
+    fn host_roster_or_notice(&self) -> String {
+        match self.state.vault.list_host_configs() {
+            Ok(hosts) if hosts.is_empty() => "（当前没有已配置主机）".to_string(),
+            Ok(hosts) => hosts
+                .iter()
+                .map(|h| format!("{}（{}）", h.alias, h.id))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Err(e) => format!("[主机名单暂不可用：{}]", e.message),
+        }
+    }
+
+    /// 任务书 3.6：所有主机找不到错误统一补当前完整名单（含归一化后仍失败的分支）。
+    fn enrich_host_not_found(&self, mut e: ErrorData) -> ErrorData {
+        let host_not_found = e
+            .data
+            .as_ref()
+            .and_then(|d| d.get("code"))
+            .and_then(Value::as_str)
+            == Some("host_not_found");
+        if host_not_found && !e.message.contains("当前主机名单") {
+            let note = format!(
+                "\n（host_id 可填主机标签或 host_list 返回的哈希；请按当前主机名单原文重试。\n当前主机名单（标签（哈希））：\n{}）",
+                self.host_roster_or_notice()
+            );
+            let msg = format!("{}{}", e.message, note);
+            e.message = msg.into();
+        }
+        e
+    }
+
+    /// call_tool 出口统一翻译：业务错误一律 isError 工具结果（任务书改动 2）。
+    fn finish_tool_error(&self, e: ErrorData) -> CallToolResult {
+        tool_error_result(self.enrich_host_not_found(e))
+    }
+}
+
 #[tool_router]
 impl McpServer {
     // 服务适配机制（详见 README「服务适配机制设计」）：
@@ -705,14 +834,14 @@ impl McpServer {
     // 外加建议性的常用端点与调用注意事项。网关只做三件事：按地址查凭据、注入、
     // 把响应里的凭据抹掉；方法/路径/参数/请求体都由模型自己决定，所以新增服务
     // 只需加一张卡片，不改代码。凭据永不进入模型上下文。
-                    #[tool(description = "本机凭证库服务商名单。每卡一行「名字｜summary」，另含 id；不含地址、端点等细节——要用任何一家，先调 card_guide 拿该卡完整说明再调。名单现读数据库，用户改完立即生效。")]
+                    #[tool(description = "本机凭证库服务商名单。每卡一行「名字｜summary」，卡名就是调用钥匙；不含地址、端点等细节——要用任何一家，先调 card_guide 拿该卡完整说明再调。名单现读数据库，用户改完立即生效。")]
     async fn gateway_list_cards(&self) -> Result<Json<CredentialResponse>, ErrorData> {
         let cards = self.state.vault.service_cards().map_err(err_to_mcp)?;
         let roster: Vec<Value> = cards.iter().map(roster_line).collect();
         Ok(Json(CredentialResponse { result: serde_json::json!({"cards": roster, "management_open": self.state.vault.is_management_unlocked(), "remaining_seconds": self.state.vault.management_remaining_seconds()}) }))
     }
 
-    #[tool(description = "查一张服务卡的完整使用说明：按卡名精确匹配（不做模糊猜测），返回该卡库内原文——名称、允许地址、注入方式、凭据字段名（只报字段名永不报值）、常用端点、注意事项全文、代理去向。也内置三份工具族使用手册：card=\"ssh\"、card=\"sftp\"、card=\"session\" 返回对应工具族的完整手册。查无此卡时回执附当前全部卡名与能力键（ssh/sftp/session）名单，按名单原文重试。")]
+    #[tool(description = "查一张服务卡的完整使用说明：按卡名匹配（首尾空白与全半角归一后精确比对，不做模糊猜测），返回该卡库内原文——名称、允许地址、注入方式、凭据字段名（只报字段名永不报值）、常用端点、注意事项全文、代理去向。也内置三份工具族使用手册：card=\"ssh\"、card=\"sftp\"、card=\"session\" 返回对应工具族的完整手册。查无此卡时回执附当前全部卡名与能力键（ssh/sftp/session）名单，按名单原文重试。")]
     async fn card_guide(
         &self,
         Parameters(req): Parameters<CardGuideRequest>,
@@ -733,54 +862,16 @@ impl McpServer {
             let card = matches.into_iter().next().unwrap();
             return Ok(Json(CredentialResponse { result: card.metadata() }));
         }
-        {
-            let names = self
-                .state
-                .vault
-                .service_cards()
-                .map_err(err_to_mcp)?
-                .iter()
-                .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_owned))
-                .collect::<Vec<_>>()
-                .join(",");
-            let keys = CAPABILITY_KEYS.join("、");
-            let msg = if matches.is_empty() {
-                format!(
-                    "卡片不存在：'{}'。当前名单：{}。能力键：{}。请按名单原文重试。",
-                    req.card, names, keys
-                )
-            } else {
-                let ids = matches
-                    .iter()
-                    .map(|c| c.id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!(
-                    "卡名 '{}' 重复（ids: {}）。请在网页改名后再用卡名查询，重名期间无法唯一命中。",
-                    req.card, ids
-                )
-            };
-            Err(ErrorData::internal_error(msg, None))
+        if matches.is_empty() {
+            return Err(self.card_not_found_error(&req.card));
         }
+        let ids = matches.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(",");
+        Err(self.duplicate_card_error(&req.card, &ids))
     }
 
     #[tool(description = "新增或修改一张服务卡片（智能体通道，需要用户在网页打开30分钟临时管理开关；用户在网页上编辑不需要开）。字段：id；name（≤40 列显示宽度）；summary（一行用途，≤60 列显示宽度，服务商名单里跟在名字后面展示，留空则只显示名字）；addresses（允许的地址，一组主机名，支持 *.example.com 且只匹配一层子域）；credentials（键值对，可多个字段如 AppKey + Secret；留空表示保留原值）；auth（bearer / header / basic / query:<参数名> / none）；header_name；endpoints（建议性的常用端点）；notes（调用注意事项——这是给智能体的提醒，写在这里会即时生效，不要写进工具说明）。凭据永不回显。")]
     async fn gateway_register_card(&self, Parameters(card): Parameters<crate::gateway::ServiceCard>) -> Result<Json<OkResult>, ErrorData> {
-        // 宽度校验（item6）：新增/编辑超限拒绝并回报当前列数。
-        let name_cols = crate::gateway::display_width(&card.name);
-        if name_cols > 40 {
-            return Err(ErrorData::invalid_params(
-                format!("服务商名超过 40 列显示宽度（当前 {name_cols} 列），拒绝写入"),
-                None,
-            ));
-        }
-        let sum_cols = crate::gateway::display_width(&card.summary);
-        if sum_cols > 60 {
-            return Err(ErrorData::invalid_params(
-                format!("summary 超过 60 列显示宽度（当前 {sum_cols} 列），拒绝写入"),
-                None,
-            ));
-        }
+        // 宽度与名称注册闸统一在 ServiceCard::validate / put_card_impl（任务书 3.2）。
         let id = card.id.clone();
         let auth = card.auth.clone();
         self.state.vault.put_service_card(card).map_err(err_to_mcp)?;
@@ -795,15 +886,15 @@ impl McpServer {
         Ok(Json(OkResult { ok:true }))
     }
 
-    #[tool(description = "按服务卡片发一次 HTTP 请求。方法、完整网址、请求头和请求体都由你决定；程序按卡片校验目标主机、按卡片的注入方式附加凭据，再把响应里出现的凭据抹掉，所以你看不到凭据的值。目标主机必须在该卡片的 addresses 里，否则直接拒绝。不要自带 Host、Forwarded、X-Forwarded-* 这类会改道请求的头，也不要试图把凭据值写进请求，两者都会被拒。跳转允许，但跳到卡片地址之外的地址时不会带凭据。")]
+    #[tool(description = "按服务卡片发一次 HTTP 请求。方法、完整网址、请求头和请求体都由你决定；程序按卡片校验目标主机、按卡片的注入方式附加凭据，再把响应里出现的凭据抹掉，所以你看不到凭据的值。目标主机必须在该卡片的 addresses 里，否则直接拒绝。不要自带 Host、Forwarded、X-Forwarded-* 这类会改道请求的头，也不要试图把凭据值写进请求，两者都会被拒。跳转允许，但跳到卡片地址之外的地址时不会带凭据。card_id 填卡片名称（名单里的名字原样填入）。")]
     async fn gateway_request(&self, Parameters(req): Parameters<GatewayRequest>) -> Result<Json<CredentialResponse>, ErrorData> {
-        let card = self.state.vault.get_service_card(&req.card_id).map_err(err_to_mcp)?;
+        let card = self.resolve_card_for_call(&req.card_id)?;
         let url = match resolve_url(&card, &req.url) {
             Ok(u) => u,
             Err(e) => {
                 // 阻断-4 路径A：无网址早退也是「卡片调用失败」，必须两段回执 + 审计留痕。
                 audit_call(&self.state, "gateway_request_failed", &card, serde_json::json!({
-                    "card": req.card_id, "method": req.method, "url": "",
+                    "card": card.id.as_str(), "method": req.method, "url": "",
                     "message": e.message.to_string()
                 }));
                 return Err(error_data_with_guide(&card, e));
@@ -811,22 +902,22 @@ impl McpServer {
         };
         let outcome = crate::gateway::execute_http(&card, &req.method, &url, req.headers, req.body).await;
         match &outcome {
-            Ok(v) => audit_call(&self.state, "gateway_request", &card, serde_json::json!({"card":req.card_id,"method":req.method,"url":url,"status":v.get("status")})),
-            Err(e) => audit_call(&self.state, "gateway_request_failed", &card, serde_json::json!({"card":req.card_id,"method":req.method,"url":url,"code":e.code.as_str(),"message":e.message})),
+            Ok(v) => audit_call(&self.state, "gateway_request", &card, serde_json::json!({"card":card.id.as_str(),"method":req.method,"url":url,"status":v.get("status")})),
+            Err(e) => audit_call(&self.state, "gateway_request_failed", &card, serde_json::json!({"card":card.id.as_str(),"method":req.method,"url":url,"code":e.code.as_str(),"message":e.message})),
         }
         let out = outcome.map_err(|e| card_err_with_guide(&card, e))?;
         Ok(Json(CredentialResponse { result: out }))
     }
 
-    #[tool(description = "按 MCP 协议调用一次远程服务（exa、微信公众号这类）。程序先握手再调用你指定的 tool_name：tool_name 是该服务提供的工具名，arguments 是它的参数。card_id 指卡片（地址与凭据都按卡片来），url 是完整 MCP 端点（必须在该卡片的允许地址内）。程序按卡片附加凭据，并把返回里出现的凭据抹掉。")]
+    #[tool(description = "按 MCP 协议调用一次远程服务（exa、微信公众号这类）。程序先握手再调用你指定的 tool_name：tool_name 是该服务提供的工具名，arguments 是它的参数。card_id 填卡片名称（名单里的名字原样填入；地址与凭据都按卡片来），url 是完整 MCP 端点（必须在该卡片的允许地址内）。程序按卡片附加凭据，并把返回里出现的凭据抹掉。")]
     async fn gateway_call_mcp(&self, Parameters(req): Parameters<GatewayCallMcp>) -> Result<Json<CredentialResponse>, ErrorData> {
-        let card = self.state.vault.get_service_card(&req.card_id).map_err(err_to_mcp)?;
+        let card = self.resolve_card_for_call(&req.card_id)?;
         let url = match resolve_url(&card, &req.url) {
             Ok(u) => u,
             Err(e) => {
                 // 阻断-4 路径A：同 gateway_request，无网址早退两段回执 + 审计留痕。
                 audit_call(&self.state, "gateway_call_mcp_failed", &card, serde_json::json!({
-                    "card": req.card_id, "url": "", "tool": req.tool_name,
+                    "card": card.id.as_str(), "url": "", "tool": req.tool_name,
                     "message": e.message.to_string()
                 }));
                 return Err(error_data_with_guide(&card, e));
@@ -834,16 +925,16 @@ impl McpServer {
         };
         let outcome = crate::gateway::execute_mcp(&card, &url, &req.tool_name, serde_json::json!(req.arguments)).await;
         match &outcome {
-            Ok(_) => audit_call(&self.state, "gateway_call_mcp", &card, serde_json::json!({"card":req.card_id,"url":url,"tool":req.tool_name})),
-            Err(e) => audit_call(&self.state, "gateway_call_mcp_failed", &card, serde_json::json!({"card":req.card_id,"url":url,"tool":req.tool_name,"code":e.code.as_str(),"message":e.message})),
+            Ok(_) => audit_call(&self.state, "gateway_call_mcp", &card, serde_json::json!({"card":card.id.as_str(),"url":url,"tool":req.tool_name})),
+            Err(e) => audit_call(&self.state, "gateway_call_mcp_failed", &card, serde_json::json!({"card":card.id.as_str(),"url":url,"tool":req.tool_name,"code":e.code.as_str(),"message":e.message})),
         }
         let out = outcome.map_err(|e| card_err_with_guide(&card, e))?;
         Ok(Json(CredentialResponse { result: out }))
     }
 
-    #[tool(description = "按服务卡片跑一次本地命令。凭据作为环境变量注入子进程，输出里出现的凭据会被抹掉，不要把凭据值写进命令。传参四选一：argv（字符串数组，程序负责转义，简单命令首选）；raw（整条命令原样交给 shell，支持管道、&&、$变量、重定向）；script（多行脚本，落盘后由 sh 执行）；command（旧字段：按空格和引号切分、不经过 shell，含管道等 shell 语法会被拒绝并提示改用 raw）。cwd 默认 /app/data/github，必须指向真实存在的目录，不再自动创建。timeout 默认 120 秒、上限 10800 秒。stdout 或 stderr 超过 64KB 时全文落盘到 /app/data/runs/，返回头尾各40行、省略行数与文件路径。")]
+    #[tool(description = "按服务卡片跑一次本地命令。凭据作为环境变量注入子进程，输出里出现的凭据会被抹掉，不要把凭据值写进命令。传参四选一：argv（字符串数组，程序负责转义，简单命令首选）；raw（整条命令原样交给 shell，支持管道、&&、$变量、重定向）；script（多行脚本，落盘后由 sh 执行）；command（旧字段：按空格和引号切分、不经过 shell，含管道等 shell 语法会被拒绝并提示改用 raw）。cwd 默认 /app/data/github，必须指向真实存在的目录，不再自动创建。timeout 默认 120 秒、上限 10800 秒。stdout 或 stderr 超过 64KB 时全文落盘到 /app/data/runs/，返回头尾各40行、省略行数与文件路径。card_id 填卡片名称（名单里的名字原样填入）。")]
     async fn gateway_run(&self, Parameters(req): Parameters<GatewayRun>) -> Result<Json<CredentialResponse>, ErrorData> {
-        let card = self.state.vault.get_service_card(&req.card_id).map_err(err_to_mcp)?;
+        let card = self.resolve_card_for_call(&req.card_id)?;
         let cwd = req.cwd.unwrap_or_else(|| "/app/data/github".to_string());
         let audit_cmd = req
             .command
@@ -864,8 +955,8 @@ impl McpServer {
             Err(e) => Err(e),
         };
         match &outcome {
-            Ok(v) => audit_call(&self.state, "gateway_run", &card, serde_json::json!({"card":req.card_id,"command":audit_cmd,"cwd":cwd,"exit_code":v.get("exit_code")})),
-            Err(e) => audit_call(&self.state, "gateway_run_failed", &card, serde_json::json!({"card":req.card_id,"command":audit_cmd,"cwd":cwd,"code":e.code.as_str(),"message":e.message})),
+            Ok(v) => audit_call(&self.state, "gateway_run", &card, serde_json::json!({"card":card.id.as_str(),"command":audit_cmd,"cwd":cwd,"exit_code":v.get("exit_code")})),
+            Err(e) => audit_call(&self.state, "gateway_run_failed", &card, serde_json::json!({"card":card.id.as_str(),"command":audit_cmd,"cwd":cwd,"code":e.code.as_str(),"message":e.message})),
         }
         let out = outcome.map_err(|e| card_err_with_guide(&card, e))?;
         Ok(Json(CredentialResponse { result: out }))
@@ -967,8 +1058,9 @@ impl McpServer {
         &self,
         Parameters(req): Parameters<UpdateHostRequest>,
     ) -> Result<Json<OkResult>, ErrorData> {
+        let host_id = self.resolve_host_key(&req.host_id).await?;
         self.state
-            .update_host(&req.host_id, req.spec)
+            .update_host(&host_id, req.spec)
             .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(OkResult { ok: true }))
     }
@@ -978,8 +1070,9 @@ impl McpServer {
         &self,
         Parameters(req): Parameters<HostIdRequest>,
     ) -> Result<Json<OkResult>, ErrorData> {
+        let host_id = self.resolve_host_key(&req.host_id).await?;
         self.state
-            .remove_host(&req.host_id)
+            .remove_host(&host_id)
             .await
             .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(OkResult { ok: true }))
@@ -992,8 +1085,9 @@ impl McpServer {
         &self,
         Parameters(req): Parameters<HostIdRequest>,
     ) -> Result<Json<ConnectResult>, ErrorData> {
+        let host_id = self.resolve_host_key(&req.host_id).await?;
         self.state
-            .connect_host(&req.host_id)
+            .connect_host(&host_id)
             .await
             .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(ConnectResult {
@@ -1008,8 +1102,9 @@ impl McpServer {
         &self,
         Parameters(req): Parameters<HostIdRequest>,
     ) -> Result<Json<ConnectResult>, ErrorData> {
+        let host_id = self.resolve_host_key(&req.host_id).await?;
         self.state
-            .disconnect_host(&req.host_id)
+            .disconnect_host(&host_id)
             .await
             .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(ConnectResult {
@@ -1024,7 +1119,8 @@ impl McpServer {
         &self,
         Parameters(req): Parameters<ExecRequest>,
     ) -> Result<Json<crate::types::ExecResult>, ErrorData> {
-        let payload = exec_payload_from_request(req)?;
+        let mut payload = exec_payload_from_request(req)?;
+        payload.host_id = self.resolve_host_key(&payload.host_id).await?;
         let r = self
             .state
             .exec(&payload.host_id, &payload.payload)
@@ -1040,9 +1136,10 @@ impl McpServer {
         &self,
         Parameters(req): Parameters<OpenPtyRequest>,
     ) -> Result<Json<crate::types::SessionInfo>, ErrorData> {
+        let host_id = self.resolve_host_key(&req.host_id).await?;
         let info = self
             .state
-            .open_pty(&req.host_id, req.rows, req.cols)
+            .open_pty(&host_id, req.rows, req.cols)
             .await
             .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(info))
@@ -1055,9 +1152,10 @@ impl McpServer {
         &self,
         Parameters(req): Parameters<OpenPtyRequest>,
     ) -> Result<Json<crate::types::SessionInfo>, ErrorData> {
+        let host_id = self.resolve_host_key(&req.host_id).await?;
         let info = self
             .state
-            .open_root_pty(&req.host_id, req.rows, req.cols)
+            .open_root_pty(&host_id, req.rows, req.cols)
             .await
             .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(info))
@@ -1156,9 +1254,10 @@ impl McpServer {
         &self,
         Parameters(req): Parameters<SftpListRequest>,
     ) -> Result<Json<SftpListResult>, ErrorData> {
+        let host_id = self.resolve_host_key(&req.host_id).await?;
         let entries = self
             .state
-            .sftp_list(&req.host_id, &req.path)
+            .sftp_list(&host_id, &req.path)
             .await
             .map_err(err_to_mcp_with_host_hint)?;
         let total = entries.len();
@@ -1174,9 +1273,10 @@ impl McpServer {
         &self,
         Parameters(req): Parameters<SftpGetRequest>,
     ) -> Result<Json<SftpGetResult>, ErrorData> {
+        let host_id = self.resolve_host_key(&req.host_id).await?;
         let bytes = self
             .state
-            .sftp_get(&req.host_id, &req.path)
+            .sftp_get(&host_id, &req.path)
             .await
             .map_err(err_to_mcp_with_host_hint)?;
         let (content, had_invalid_utf8) = match std::str::from_utf8(&bytes) {
@@ -1197,9 +1297,10 @@ impl McpServer {
         &self,
         Parameters(req): Parameters<SftpGetRequest>,
     ) -> Result<Json<SftpGetBase64Result>, ErrorData> {
+        let host_id = self.resolve_host_key(&req.host_id).await?;
         let bytes = self
             .state
-            .sftp_get(&req.host_id, &req.path)
+            .sftp_get(&host_id, &req.path)
             .await
             .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(SftpGetBase64Result {
@@ -1213,8 +1314,9 @@ impl McpServer {
         &self,
         Parameters(req): Parameters<SftpPutRequest>,
     ) -> Result<Json<OkResult>, ErrorData> {
+        let host_id = self.resolve_host_key(&req.host_id).await?;
         self.state
-            .sftp_put(&req.host_id, &req.path, req.content.as_bytes())
+            .sftp_put(&host_id, &req.path, req.content.as_bytes())
             .await
             .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(OkResult { ok: true }))
@@ -1230,8 +1332,9 @@ impl McpServer {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(req.content_base64.as_bytes())
             .map_err(|e| ErrorData::invalid_params(format!("invalid base64 content: {e}"), None))?;
+        let host_id = self.resolve_host_key(&req.host_id).await?;
         self.state
-            .sftp_put(&req.host_id, &req.path, &bytes)
+            .sftp_put(&host_id, &req.path, &bytes)
             .await
             .map_err(err_to_mcp_with_host_hint)?;
         Ok(Json(OkResult { ok: true }))
@@ -1244,10 +1347,11 @@ impl McpServer {
         &self,
         Parameters(req): Parameters<SftpDownloadFileRequest>,
     ) -> Result<Json<SftpFileTransferResult>, ErrorData> {
+        let host_id = self.resolve_host_key(&req.host_id).await?;
         let r = self
             .state
             .sftp_download_file(
-                &req.host_id,
+                &host_id,
                 &req.remote_path,
                 &req.local_path,
                 req.overwrite,
@@ -1273,10 +1377,11 @@ impl McpServer {
         &self,
         Parameters(req): Parameters<SftpUploadFileRequest>,
     ) -> Result<Json<SftpFileTransferResult>, ErrorData> {
+        let host_id = self.resolve_host_key(&req.host_id).await?;
         let r = self
             .state
             .sftp_upload_file(
-                &req.host_id,
+                &host_id,
                 &req.local_path,
                 &req.remote_path,
                 req.overwrite,
@@ -1303,6 +1408,9 @@ impl ServerHandler for McpServer {
     /// 卡片调用工具面（card_id 三件套 + card_guide）缺参数时，从原始 arguments
     /// 尽力提取卡片键，取到卡则回执 = 框架原错误 + 第二段该卡 guide 全文；
     /// 提取不到卡片就原错误透传，不瞎猜。其余工具与全部成功路径行为不变。
+    /// 任务书改动 2（isError 通道）：所有进入本出口的业务/参数错误统一转成
+    /// Ok(CallToolResult{isError:true, 正文首行带 [错误码]})，JSON-RPC error 仅剩
+    /// 协议层（请求帧畸形、未知 method）；23 个处理函数仍照旧返回 Err。
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
@@ -1312,7 +1420,7 @@ impl ServerHandler for McpServer {
         // v2 根案（任务书改动 3）：23 项远程操作旧名直调一律拒绝并指路，附对应族
         // 手册全文；gateway_invoke 内部直调 handler 不走 MCP 路由，不受此拒影响。
         if is_retired_tool(&tool_name) {
-            return Err(retired_tool_rejection(&tool_name));
+            return Ok(self.finish_tool_error(retired_tool_rejection(&tool_name)));
         }
         let arguments = request.arguments.clone();
         let result = self.tool_router.call(
@@ -1335,11 +1443,11 @@ impl ServerHandler for McpServer {
                         .map(str::to_owned)
                 });
                 if let Some(card_key) = card_key {
-                    if let Ok(card) = self.state.vault.get_service_card(&card_key) {
+                    if let Ok(card) = self.resolve_card_for_call(&card_key) {
                         audit_call(&self.state, "mcp_invalid_params", &card, serde_json::json!({
-                            "card": card_key, "tool": tool_name, "message": e.message.to_string()
+                            "card": card.id.as_str(), "tool": tool_name, "message": e.message.to_string()
                         }));
-                        return Err(error_data_with_guide(&card, e));
+                        return Ok(self.finish_tool_error(error_data_with_guide(&card, e)));
                     }
                 }
                 if tool_name == "gateway_invoke" {
@@ -1355,7 +1463,7 @@ impl ServerHandler for McpServer {
                     // 识别框架拒参（pinned rev 0263064，handler/server/tool.rs:190 唯一
                     // 产出点；本仓库 handler 错误消息均不以该前缀开头）。
                     if !e.message.starts_with("failed to deserialize parameters:") {
-                        return Err(e);
+                        return Ok(self.finish_tool_error(e));
                     }
                     let msg = format!(
                         "{}\n\n—— gateway_invoke 用法 ——\n{}\n当前名单（第一级披露，卡行与能力行）：\n{}",
@@ -1363,10 +1471,11 @@ impl ServerHandler for McpServer {
                         tool_directory_text(),
                         self.roster_or_notice(),
                     );
-                    return Err(ErrorData::invalid_params(msg, e.data));
+                    return Ok(self.finish_tool_error(ErrorData::invalid_params(msg, e.data)));
                 }
-                Err(e)
+                Ok(self.finish_tool_error(e))
             }
+            Err(e) => Ok(self.finish_tool_error(e)),
             other => other,
         }
     }
@@ -1504,26 +1613,25 @@ mod tests {
         }
     }
 
-    /// 重要-1③：roster_line 必须对超宽存量名做截断显示（带省略号），
-    /// 且原值保留在 name 字段——存储不动只在显示层截断。
+    /// 任务书 3.2：名单显示端取消截断（`…`），roster_line 直接全名；超限在注册闸即拒。
     #[test]
-    fn roster_line_truncates_overwide_display_only() {
+    fn roster_line_shows_full_name_without_truncation() {
         let long = format!("超长存量卡名字需要超过四十列的阈值呀{}", "X".repeat(30));
         assert!(crate::gateway::display_width(&long) > 40);
         let card = serde_json::json!({"id": "legacy", "name": long, "summary": ""});
         let line = roster_line(&card);
         let shown = line.get("line").and_then(Value::as_str).unwrap();
-        assert!(shown.ends_with('…'), "missing ellipsis: {shown}");
-        assert!(crate::gateway::display_width(shown) <= 40, "shown too wide: {shown}");
+        assert_eq!(shown, long.as_str(), "roster line must show the full name");
+        assert!(!shown.ends_with('…'), "truncation must be gone: {shown}");
         assert_eq!(line.get("name").and_then(Value::as_str), Some(long.as_str()));
 
-        // summary 同口径：超宽 summary 截到 ≤60 列，整行（名｜summary）不超 102。
-        let card2 = serde_json::json!({"id": "legacy2", "name": "窄名卡", "summary": "长".repeat(40)});
+        // 摘要同样不截断（超限 summary 也在注册闸被拒，存量直接全量显示）。
+        let summary = "长".repeat(40);
+        let card2 = serde_json::json!({"id": "legacy2", "name": "窄名卡", "summary": summary});
         let line2 = roster_line(&card2);
         let shown2 = line2.get("line").and_then(Value::as_str).unwrap();
-        assert!(crate::gateway::display_width(shown2) <= 40 + 1 + 60, "line too wide: {shown2}");
-        assert!(shown2.ends_with('…'));
-        assert_eq!(line2.get("summary").and_then(Value::as_str), Some("长".repeat(40).as_str()));
+        assert_eq!(shown2, format!("窄名卡｜{}", "长".repeat(40)));
+        assert_eq!(line2.get("summary").and_then(Value::as_str), Some(summary.as_str()));
     }
 
     /// M1（设计 3.5、任务书改动 2/5）：常驻清单=白名单 8 项薄入口；23 项退场名

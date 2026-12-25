@@ -292,6 +292,7 @@ impl Vault {
 
     fn put_card_impl(&self, mut card: crate::gateway::ServiceCard) -> Result<()> {
         card.validate()?;
+        self.ensure_unique_card_name(&card)?;
         if card.credentials.is_empty() {
             if let Ok(existing) = self.get_service_card(&card.id) { card.credentials = existing.credentials; }
         }
@@ -302,6 +303,35 @@ impl Vault {
         Ok(())
     }
 
+    /// 卡片名称全库唯一闸（任务书 3.2/3.4）：查重与运行时查卡共用
+    /// gateway::normalize_key；放在统一写入层，MCP 注册、网页保存与
+    /// import.json 导入全走这里，import 无法绕过。更新自身不算撞名。
+    fn ensure_unique_card_name(&self, card: &crate::gateway::ServiceCard) -> Result<()> {
+        let key = crate::gateway::normalize_key(&card.name);
+        let ids: Vec<String> = {
+            self.card_table()?;
+            let conn = self.lock_conn();
+            let mut stmt = conn.prepare("SELECT id FROM gateway_cards ORDER BY id")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for id in ids {
+            if id == card.id { continue; }
+            if let Ok(other) = self.get_service_card(&id) {
+                if crate::gateway::normalize_key(&other.name) == key {
+                    return Err(ConnectorError::new(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "服务商名 '{}' 与已有卡片重名（归一化后相同）：撞车卡片 id={}（已有名称 '{}'），拒绝写入",
+                            card.name, id, other.name
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn get_service_card(&self, id: &str) -> Result<crate::gateway::ServiceCard> {
         self.card_table()?;
         let sealed: Vec<u8> = self.lock_conn().query_row("SELECT sealed FROM gateway_cards WHERE id=?1", [id], |r| r.get(0))?;
@@ -309,8 +339,27 @@ impl Vault {
         serde_json::from_slice(&bytes).map_err(|_| ConnectorError::internal("card unreadable"))
     }
 
-    /// 按卡名精确匹配查服务卡（设计 3.3：card_guide 的入参是卡片名字）。
-    /// 返回全部同名卡：通常 0 或 1 张；多于 1 张说明卡名重复，由调用方报歧义。
+    /// 按内部标识查卡（任务书 3.1 标识兜底）：不存在返回 None，其他读库/解密错误照常上抛。
+    pub fn find_service_card(&self, id: &str) -> Result<Option<crate::gateway::ServiceCard>> {
+        self.card_table()?;
+        let sealed: Option<Vec<u8>> = {
+            let conn = self.lock_conn();
+            conn.query_row("SELECT sealed FROM gateway_cards WHERE id=?1", [id], |r| r.get(0))
+                .optional()?
+        };
+        match sealed {
+            None => Ok(None),
+            Some(sealed) => {
+                let bytes = self.with_dek(|dek| open(dek, &sealed))?;
+                serde_json::from_slice(&bytes)
+                    .map(Some)
+                    .map_err(|_| ConnectorError::internal("card unreadable"))
+            }
+        }
+    }
+
+    /// 按卡名查服务卡（设计 3.3 + 任务书 3.4）：与注册查重共用 gateway::normalize_key
+    /// 归一后精确匹配。返回全部同名卡：通常 0 或 1 张；多于 1 张说明存量卡名重复，由调用方报歧义。
     /// 无法解密的存量卡跳过（不因单张损坏卡阻塞按名查找）。
     pub fn get_service_cards_by_name(&self, name: &str) -> Result<Vec<crate::gateway::ServiceCard>> {
         self.card_table()?;
@@ -319,10 +368,11 @@ impl Vault {
             let mut stmt = conn.prepare("SELECT id FROM gateway_cards ORDER BY id")?;
             stmt.query_map([], |row| row.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?
         };
+        let key = crate::gateway::normalize_key(name);
         let mut matches = Vec::new();
         for id in &ids {
             if let Ok(card) = self.get_service_card(id) {
-                if card.name == name {
+                if crate::gateway::normalize_key(&card.name) == key {
                     matches.push(card);
                 }
             }
@@ -390,6 +440,8 @@ impl Vault {
     /// Insert a new host, returning its assigned id.
     pub fn add_host(&self, spec: HostSpec) -> Result<String> {
         self.require_management()?;
+        crate::gateway::validate_key_label(&spec.alias, 40, "主机标签")?;
+        self.ensure_unique_host_label(&spec.alias, None)?;
         let id = Self::gen_id()?;
         let cfg = HostConfig {
             id: id.clone(),
@@ -412,6 +464,8 @@ impl Vault {
         self.require_management()?;
         // Ensure it exists.
         let existing = self.get_host_config(id)?;
+        crate::gateway::validate_key_label(&spec.alias, 40, "主机标签")?;
+        self.ensure_unique_host_label(&spec.alias, Some(id))?;
         let cfg = HostConfig {
             id: id.to_string(),
             alias: spec.alias,
@@ -425,6 +479,27 @@ impl Vault {
             become_root: merge_become_root(existing.become_root, spec.become_root),
         };
         self.persist_host(&cfg)
+    }
+
+    /// 主机标签全库唯一闸（任务书 3.3/3.4）：与查询共用 gateway::normalize_key；
+    /// 撞车报错写明撞车主机 id。
+    fn ensure_unique_host_label(&self, alias: &str, exclude_id: Option<&str>) -> Result<()> {
+        let key = crate::gateway::normalize_key(alias);
+        for cfg in self.list_host_configs()? {
+            if Some(cfg.id.as_str()) == exclude_id {
+                continue;
+            }
+            if crate::gateway::normalize_key(&cfg.alias) == key {
+                return Err(ConnectorError::new(
+                    ErrorCode::BadRequest,
+                    format!(
+                        "主机标签 '{}' 与已有主机重名（归一化后相同）：撞车主机 id={}（已有标签 '{}'），拒绝写入",
+                        alias, cfg.id, cfg.alias
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn persist_host(&self, cfg: &HostConfig) -> Result<()> {
@@ -599,6 +674,70 @@ mod tests {
             std::env::temp_dir().join(format!("vault-test-{}", super::Vault::gen_id().unwrap()));
         std::fs::create_dir_all(&dir).unwrap();
         Vault::open(&dir.join("vault.db"), &dir.join("runtime-key")).unwrap()
+    }
+
+    fn test_card(id: &str, name: &str) -> crate::gateway::ServiceCard {
+        crate::gateway::ServiceCard {
+            id: id.to_string(),
+            name: name.to_string(),
+            summary: String::new(),
+            addresses: vec!["example.invalid".to_string()],
+            credentials: Default::default(),
+            auth: "none".to_string(),
+            header_name: String::new(),
+            endpoints: vec![],
+            notes: String::new(),
+            timeout: None,
+        }
+    }
+
+    #[test]
+    fn card_name_gate_rejects_normalized_duplicate_and_overlong_on_put_card() {
+        let v = temp_vault();
+        v.init("pw").unwrap();
+        v.put_service_card(test_card("dup-a", "豆包搜索（国内版）")).unwrap();
+        // 导入通道（daemon/mod.rs 的 CREDENTIAL_VAULT_IMPORT_FILE）也走同一 put_card_impl，
+        // 全半角变体归一后同名必须拒绝，并写明撞车卡片 id。
+        let e = v.put_service_card(test_card("dup-b", "豆包搜索(国内版)")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadRequest);
+        assert!(e.message.contains("dup-a"), "must name colliding card id: {}", e.message);
+        // 更新自身不算撞名
+        v.put_service_card(test_card("dup-a", "豆包搜索（国内版）")).unwrap();
+        // 超长名导入同样注册即拒
+        let long = "这".repeat(21);
+        let e = v.put_service_card(test_card("import-long", &long)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadRequest);
+        assert!(e.message.contains("40") && e.message.contains("42"), "{}", e.message);
+    }
+
+    #[test]
+    fn host_label_gate_rejects_normalized_duplicate_and_bad_chars() {
+        let v = temp_vault();
+        v.init("pw").unwrap();
+        let spec = |alias: &str| HostSpec {
+            alias: alias.to_string(),
+            host: "192.0.2.10".into(),
+            port: 22,
+            user: "root".into(),
+            notes: String::new(),
+            auth: AuthMethod::Password { password: "pw".into() },
+            jump_hosts: vec![],
+            env: Default::default(),
+            become_root: None,
+        };
+        let id = v.add_host(spec("生产 主机（全角）")).unwrap();
+        assert_eq!(v.get_host_config(&id).unwrap().alias, "生产 主机（全角）");
+        let e = v.add_host(spec("生产 主机(全角)")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadRequest);
+        assert!(e.message.contains(&id), "must name colliding host id: {}", e.message);
+        for bad in ["", " 前导", "bad/标签", "bad|标签", "bad\u{0}标签"] {
+            assert!(v.add_host(spec(bad)).is_err(), "bad host label accepted: {bad:?}");
+        }
+        // 更新自身（标签不变）允许；改成撞名标签拒绝
+        v.update_host(&id, spec("生产 主机（全角）")).unwrap();
+        let id2 = v.add_host(spec("另一台主机")).unwrap();
+        let e = v.update_host(&id2, spec("生产 主机(全角)")).unwrap_err();
+        assert_eq!(e.code, ErrorCode::BadRequest);
     }
 
     #[test]
