@@ -166,6 +166,10 @@ const ROSTER_CAPABILITY_LINES: [&str; 3] = [
     "远程服务器·文件传输｜上传下载远端文件，先查手册 card_guide(\"sftp\")",
 ];
 
+/// 能力键（设计 3.2/3.3）：内置手册的三个键。查无此卡报错的名单同样附上它们
+/// （设计 3.3「当前名单：{全部卡名+能力键}」），使「按名单原文重试」对能力手册也能命中。
+const CAPABILITY_KEYS: [&str; 3] = ["ssh", "sftp", "session"];
+
 /// 第一级常驻清单白名单（设计 3.5，任务书改动 2）：tools/list 只申报这 8 项薄入口，
 /// 写死成常量数组，防今后任何新工具意外回漏；23 项远程操作族一律不进清单。
 const RESIDENT_TOOLS: [&str; 8] = [
@@ -695,7 +699,7 @@ impl McpServer {
         Ok(Json(CredentialResponse { result: serde_json::json!({"cards": roster, "management_open": self.state.vault.is_management_unlocked(), "remaining_seconds": self.state.vault.management_remaining_seconds()}) }))
     }
 
-    #[tool(description = "查一张服务卡的完整使用说明：按卡名精确匹配（不做模糊猜测），返回该卡库内原文——名称、允许地址、注入方式、凭据字段名（只报字段名永不报值）、常用端点、注意事项全文、代理去向。也内置三份工具族使用手册：card=\"ssh\"、card=\"sftp\"、card=\"session\" 返回对应工具族的完整手册。查无此卡时回执附当前全部卡名名单，按名单原文重试。")]
+    #[tool(description = "查一张服务卡的完整使用说明：按卡名精确匹配（不做模糊猜测），返回该卡库内原文——名称、允许地址、注入方式、凭据字段名（只报字段名永不报值）、常用端点、注意事项全文、代理去向。也内置三份工具族使用手册：card=\"ssh\"、card=\"sftp\"、card=\"session\" 返回对应工具族的完整手册。查无此卡时回执附当前全部卡名与能力键（ssh/sftp/session）名单，按名单原文重试。")]
     async fn card_guide(
         &self,
         Parameters(req): Parameters<CardGuideRequest>,
@@ -726,10 +730,11 @@ impl McpServer {
                 .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_owned))
                 .collect::<Vec<_>>()
                 .join(",");
+            let keys = CAPABILITY_KEYS.join("、");
             let msg = if matches.is_empty() {
                 format!(
-                    "卡片不存在：'{}'。当前名单：{}。请按名单原文重试。",
-                    req.card, names
+                    "卡片不存在：'{}'。当前名单：{}。能力键：{}。请按名单原文重试。",
+                    req.card, names, keys
                 )
             } else {
                 let ids = matches
@@ -1360,22 +1365,19 @@ impl ServerHandler for McpServer {
     }
 
     fn get_info(&self) -> ServerInfo {
+        // v2 形态（设计 3.2/3.5）：instructions 只作一句定位与用法引导，
+        // 不得承载名单本体（OpenMausBot 丢弃该字段，已证；名单唯一载体是
+        // gateway_request description 尾部）。旧 23 项直调口径全部退场。
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "SSH maintenance connector. When the user asks to operate SSH hosts, remote Linux \
-             machines, VPS instances, or server-side files and commands that are available in this \
-             connector, prefer these MCP tools over spawning local `ssh`, `scp`, or `sftp` shell \
-             commands. Start with `host_list` to discover configured hosts and connection state; \
-             use `host_connect` only when an explicit connection check is needed because `exec`, \
-             PTY, and SFTP operations connect on demand. Hosts and credentials are managed by a \
-             human via a separate Web UI; you can create/update hosts and reference them by \
-             host_id, but you can never read stored credentials. Prefer `exec` with the `argv` \
-             payload for one-shot commands because it is auto-quoted. Use `script` for multi-line \
-             non-interactive work, `raw` only when you intentionally own shell quoting, \
-             `session_open` for stateful interactive work (editors, REPLs, prompts), \
-             `session_open_root` when the host is configured to log in as a normal user and then \
-             run `su -` to root, text SFTP for UTF-8 files, `sftp_download_file`/`sftp_upload_file` \
-             for large binary files, archives, packages, images, APKs, and exact-byte file transfer, \
-             and base64 SFTP tools only for small binary payloads that safely fit in MCP context.",
+            "Credential gateway with progressive disclosure. The resident tool list is only \
+             8 thin entries; the full roster of service cards and capabilities is appended to \
+             the `gateway_request` description on every tools/list. To use any service or \
+             capability, first call `card_guide` with the exact card name (or `card_guide(\
+             \"ssh\"/\"sftp\"/\"session\")` for the remote-server capability manuals), then follow \
+             the returned guide: service calls go through `gateway_request`/`gateway_run`/\
+             `gateway_call_mcp`, remote server operations run via `gateway_invoke{tool, params}`. \
+             Card register/remove needs a temporary management grant opened by the human in the \
+             Web UI. Stored credentials are never readable or echoed.",
         )
     }
 }

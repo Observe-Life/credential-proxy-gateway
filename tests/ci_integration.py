@@ -86,7 +86,8 @@ class Mcp:
                      "Accept": "application/json, text/event-stream"}), timeout=30)
         self.sid = r.headers.get("mcp-session-id")
         assert self.sid, "missing mcp-session-id header"
-        r.read()
+        # initialize 结果存档：instructions 新形态用例直接读这里（rmcp 放在 result 顶层）。
+        self.init_result = sse_data(r.read().decode())["result"]
         urllib.request.urlopen(urllib.request.Request(
             BASE + "/mcp",
             data=json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode(),
@@ -274,7 +275,8 @@ def t_card_guide_builtin_ssh_sftp_session():
 
 
 def t_card_guide_miss_lists_roster():
-    """item 2 + 阻断-1：查无此卡报错附「卡名」名单（join 的是 name 不是 id）。"""
+    """item 2 + 阻断-1 + v2 收尾：查无此卡报错附「卡名+能力键」名单（join 的是 name
+    不是 id；能力键 ssh/sftp/session 使「按名单原文重试」对内置手册也能命中，设计 3.3）。"""
     r = MCP.call("gateway_register_card", fixture_card("ci-miss-probe", "Miss Probe Card"))
     assert r.get("ok") is True, r
     r = MCP.call("card_guide", {"card": "不存在的卡"})
@@ -282,7 +284,25 @@ def t_card_guide_miss_lists_roster():
     assert "卡片不存在：'不存在的卡'" in msg, msg
     assert "当前名单：" in msg, msg
     assert "Miss Probe Card" in msg, f"roster in error must list card names: {msg}"
+    assert "能力键：" in msg, f"roster in error must carry capability keys (设计 3.3): {msg}"
+    for key in ("ssh", "sftp", "session"):
+        assert key in msg, f"capability key {key} missing from miss error: {msg}"
     assert "重试" in msg, msg
+
+
+def t_get_info_instructions_new_form():
+    """v2 收尾：initialize instructions 改新形态——只讲 8 项薄入口定位、名单载体
+    （gateway_request description 尾部）与 card_guide→gateway_invoke 用法；
+    不再出现旧 23 项直调口径，也不得承载名单本体（设计 3.2 禁令）。"""
+    instructions = MCP.init_result.get("instructions", "")
+    assert instructions, "initialize result must carry instructions"
+    assert "card_guide" in instructions, instructions
+    assert "gateway_invoke" in instructions, instructions
+    assert "gateway_request" in instructions, instructions
+    for retired in ("host_list", "host_connect", "session_open", "sftp_get", "`exec`"):
+        assert retired not in instructions, f"stale v1 tool reference in instructions: {retired}"
+    assert ROSTER_HEADER not in instructions, "instructions must not carry the roster body"
+    assert "SSH maintenance connector" not in instructions, "stale v1 copy in instructions"
 
 
 def t_list_cards_roster_shape():
@@ -557,7 +577,8 @@ def main():
         ("item1 卡片 summary 字段", t_card_summary_field),
         ("item2 card_guide 卡名精确命中", t_card_guide_hit),
         ("item2+改动4 内置工具族手册带导流句", t_card_guide_builtin_ssh_sftp_session),
-        ("item2 查无此卡附卡名名单", t_card_guide_miss_lists_roster),
+        ("item2 查无此卡附卡名+能力键名单", t_card_guide_miss_lists_roster),
+        ("v2 收尾 initialize instructions 新形态", t_get_info_instructions_new_form),
         ("item3 list_cards 名单形态", t_list_cards_roster_shape),
         ("item4+改动2 常驻名单动态拼装与能力三行", t_roster_in_gateway_request_description),
         ("改动3 旧名直调被拒附族手册", t_old_name_direct_call_rejected),
