@@ -129,6 +129,10 @@ def fixture_card(cid="ci-fixture", name="CI Fixture Card", **extra):
 
 def t_vault_and_grant():
     status = http("/api/status")
+    if not status.get("vault_initialized"):
+        r = http("/api/vault/init", {"master_password": MP})
+        assert r.get("ok") is True, f"vault init failed: {r}"
+        status = http("/api/status")
     assert status["vault_initialized"] is True, status
     assert status["vault_unlocked"] is True, status
     grant = http("/api/management/grant", {"enabled": True}, method="PUT")
