@@ -100,9 +100,9 @@ fn error_data_with_guide(card: &crate::gateway::ServiceCard, mut d: ErrorData) -
     d
 }
 
-/// gateway_invoke 收到未知 tool 名：报错 + 三族手册目录 + 提示先查 card_guide
-/// （设计 3.4「tool 名不存在时附三族目录+当前名单」的目录部分，任务书改动 1）。
-fn unknown_tool_error(tool: &str) -> ErrorData {
+/// 三族目录文本（设计 3.4「三族目录」）：未知 tool 名报错与 gateway_invoke 框架层
+/// 拒参兜底（漏传 tool 字段、tool 非字符串）共用同一段目录。
+fn tool_directory_text() -> String {
     fn family_names(family: &str) -> String {
         guides::TOOL_FAMILY_DESC
             .iter()
@@ -111,15 +111,26 @@ fn unknown_tool_error(tool: &str) -> ErrorData {
             .collect::<Vec<_>>()
             .join("、")
     }
-    let msg = format!(
-        "gateway_invoke 不认识工具名：'{tool}'。可执行范围只有远程操作族 23 项，按族列出：\n\
+    format!(
+        "可执行范围只有远程操作族 23 项，按族列出：\n\
          ssh 族（主机与一次性命令）：{}\n\
          session 族（交互会话）：{}\n\
-         sftp 族（文件传输）：{}\n\
-         先用 card_guide(\"ssh\"/\"sftp\"/\"session\") 查对应族手册，再 gateway_invoke{{tool, params}}。",
+         sftp 族（文件传输）：{}",
         family_names("ssh"),
         family_names("session"),
         family_names("sftp"),
+    )
+}
+
+/// gateway_invoke 收到未知 tool 名：报错 + 三族手册目录 + 当前名单 + 提示先查 card_guide
+/// （设计 3.4「tool 名不存在时附三族目录+当前名单」；第二轮评审重要-1 补名单部分——
+/// roster 由调用方 fail-open 取得，读库失败时为降级提示而非空段）。
+fn unknown_tool_error(tool: &str, roster: &str) -> ErrorData {
+    let msg = format!(
+        "gateway_invoke 不认识工具名：'{tool}'。{}\n\
+         先用 card_guide(\"ssh\"/\"sftp\"/\"session\") 查对应族手册，再 gateway_invoke{{tool, params}}。\n\
+         当前名单（第一级披露，卡行与能力行）：\n{roster}",
+        tool_directory_text(),
     );
     ErrorData::invalid_params(msg, None)
 }
@@ -858,6 +869,18 @@ impl McpServer {
         Ok(Json(CredentialResponse { result: out }))
     }
 
+    /// 名单 fail-open 读取（list_tools 与第三级兜底共用）：读库失败降级为可见提示，
+    /// 不拖垮调用面（与 list_tools 同口径收敛）。
+    fn roster_or_notice(&self) -> String {
+        match roster_text(&self.state) {
+            Ok(text) => text,
+            Err(e) => {
+                tracing::warn!(error = %e.message, "roster unavailable; degraded to notice");
+                format!("[名单暂不可用：{}]", e.message)
+            }
+        }
+    }
+
     #[tool(description = "统一执行入口：远程操作族（SSH 主机/会话/SFTP 共 23 项）已退出工具清单，一律经此调用。用法：先 card_guide(\"ssh\"/\"sftp\"/\"session\") 查对应族手册拿到参数说明，再 gateway_invoke{tool:\"exec\", params:{...}}。参数校验在网关侧原样执行，失败回执自动附该工具所在族手册的相关部分；tool 名不存在时附三族目录。")]
     async fn gateway_invoke(
         &self,
@@ -869,7 +892,7 @@ impl McpServer {
                 .map(|v| Json(CredentialResponse { result: v }))
                 .map_err(|e| invoke_err_with_manual(&req.tool, e));
         }
-        Err(unknown_tool_error(&req.tool))
+        Err(unknown_tool_error(&req.tool, &self.roster_or_notice()))
     }
 
     /// gateway_invoke 分发（任务书改动 1）：按 tool 名把 params 反序列化成既有请求
@@ -911,7 +934,7 @@ impl McpServer {
             "sftp_put_base64" => self.sftp_put_base64(Parameters(parse::<SftpPutBase64Request>("sftp_put_base64", &params)?)).await.map(ok_value),
             "sftp_download_file" => self.sftp_download_file(Parameters(parse::<SftpDownloadFileRequest>("sftp_download_file", &params)?)).await.map(ok_value),
             "sftp_upload_file" => self.sftp_upload_file(Parameters(parse::<SftpUploadFileRequest>("sftp_upload_file", &params)?)).await.map(ok_value),
-            _ => Err(unknown_tool_error(tool)),
+            _ => Err(unknown_tool_error(tool, &self.roster_or_notice())),
         }
     }
 
@@ -1316,6 +1339,18 @@ impl ServerHandler for McpServer {
                         return Err(error_data_with_guide(&card, e));
                     }
                 }
+                if tool_name == "gateway_invoke" {
+                    // 第二轮评审重要-1：gateway_invoke 框架层拒参（漏传 tool 字段、tool
+                    // 非字符串等，rmcp 反序列化在进 handler 前失败）同样两段兜底——
+                    // 第一段原错误，第二段三族目录+当前名单（设计 3.4）。
+                    let msg = format!(
+                        "{}\n\n—— gateway_invoke 用法 ——\n{}\n当前名单（第一级披露，卡行与能力行）：\n{}",
+                        e.message,
+                        tool_directory_text(),
+                        self.roster_or_notice(),
+                    );
+                    return Err(ErrorData::invalid_params(msg, e.data));
+                }
                 Err(e)
             }
             other => other,
@@ -1340,13 +1375,7 @@ impl ServerHandler for McpServer {
         // fail-open：名单读失败（vault 锁定、单卡密文损坏）不能拖垮整个 tools/list，
         // 否则 8 项薄入口从客户端整体消失、连报错自救都做不到。
         // 名单区降级为一行可见提示，工具表照常返回。
-        let roster = match roster_text(&self.state) {
-            Ok(text) => text,
-            Err(e) => {
-                tracing::warn!(error = %e.message, "roster unavailable; tools/list degraded to notice");
-                format!("[名单暂不可用：{}]", e.message)
-            }
-        };
+        let roster = self.roster_or_notice();
         if let Some(tool) = tools.iter_mut().find(|t| t.name == "gateway_request") {
             let mut desc = tool
                 .description
@@ -1582,14 +1611,25 @@ mod tests {
         assert_eq!(plain.message, ErrorData::invalid_params("boom", None).message);
     }
 
-    /// 任务书改动 1：gateway_invoke 未知 tool 名报错附三族目录并提示先查 card_guide。
+    /// 任务书改动 1 + 第二轮评审重要-1：gateway_invoke 未知 tool 名报错附三族目录、
+    /// 当前名单并提示先查 card_guide。
     #[test]
-    fn unknown_tool_error_lists_three_family_directory() {
-        let e = unknown_tool_error("nonsense");
+    fn unknown_tool_error_lists_three_family_directory_and_roster() {
+        let e = unknown_tool_error(
+            "nonsense",
+            "CI Fixture Card｜测试摘要\n远程服务器·连接与命令｜连上服务器跑一次性命令，先查手册 card_guide(\"ssh\")",
+        );
         assert!(e.message.contains("不认识工具名：'nonsense'"), e.message);
         for marker in ["host_list", "session_open", "sftp_list", "card_guide", "gateway_invoke"] {
             assert!(e.message.contains(marker), "directory missing {marker}: {}", e.message);
         }
+        // 第二段必须是当前名单：卡行与能力行都要出现
+        assert!(e.message.contains("CI Fixture Card｜测试摘要"), "roster missing: {}", e.message);
+        assert!(e.message.contains("card_guide(\"ssh\")"), "capability line missing: {}", e.message);
+        // 目录在前、名单在后（两段结构）
+        let dir_pos = e.message.find("host_list").unwrap();
+        let roster_pos = e.message.find("当前名单").unwrap();
+        assert!(dir_pos < roster_pos, "directory must precede the roster");
     }
 
     #[test]

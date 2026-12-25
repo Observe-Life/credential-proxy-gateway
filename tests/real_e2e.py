@@ -34,6 +34,16 @@ TEST_USER = "sshmcp-e2e"
 PRIMARY_PORT = 22222
 ROTATE_PORT = 22223
 
+# v2 退场集合（与 src/mcp/guides.rs TOOL_FAMILY_DESC 一致）：这些旧名在 tools/list
+# 已退出，调用一律走 Mcp.invoke → gateway_invoke{tool, params}（评审重要-4 改口）。
+RETIRED_TOOLS = {
+    "host_list", "host_add", "host_update", "host_remove", "host_connect",
+    "host_disconnect", "exec", "session_open", "session_open_root", "session_list",
+    "session_send_text", "session_send_key", "session_screen", "session_read",
+    "session_resize", "session_close", "sftp_list", "sftp_get", "sftp_get_base64",
+    "sftp_put", "sftp_put_base64", "sftp_download_file", "sftp_upload_file",
+}
+
 
 def required(name: str) -> str:
     value = os.environ.get(name)
@@ -137,6 +147,15 @@ class Mcp:
         if result.get("isError"):
             return {"_error": result}
         return json.loads(result["content"][0]["text"])
+
+    def invoke(self, tool: str, params: dict):
+        """v2 改口（评审重要-4）：远程操作族 23 项一律经 gateway_invoke{tool, params}。
+        成功载荷包在 {"result": ...} 一层，这里解开，旧断言口径不变。"""
+        assert tool in RETIRED_TOOLS, f"{tool} is not a remote-family tool name"
+        data = self.call("gateway_invoke", {"tool": tool, "params": params})
+        if isinstance(data, dict) and list(data.keys()) == ["result"]:
+            return data["result"]
+        return data
 
 
 def assert_error_code(result, expected: str):
@@ -293,7 +312,7 @@ def main() -> int:
         bootstrap_key_pem = bootstrap_key.read_text()
 
         def add(alias, target_host, target_port, auth, jumps=None):
-            result = mcp.call(
+            result = mcp.invoke(
                 "host_add",
                 {
                     "alias": alias,
@@ -361,13 +380,18 @@ def main() -> int:
         wait_http(api, daemon)
         assert api.request("/api/status")[1]["vault_unlocked"] is False
         locked_mcp = Mcp(api.base)
-        assert_error_code(locked_mcp.call("host_list", {}), "vault_locked")
+        assert_error_code(locked_mcp.invoke("host_list", {}), "vault_locked")
         assert api.request("/api/vault/unlock", {"master_password": "wrong"})[0] == 401
         assert api.request("/api/vault/unlock", {"master_password": master_password})[0] == 200
         mcp = Mcp(api.base)
 
+        # v2 兼容性负向断言（评审重要-4）：旧名直调必须被拒并指路，不允许静默成功。
+        rejected = mcp.call("exec", {})
+        err_text = json.dumps(rejected, ensure_ascii=False)
+        assert "_error" in rejected and "该工具已收进 gateway_invoke" in err_text, rejected
+
         for host_id in [password_id, key_id, keyboard_id, jump_id]:
-            result = mcp.call("exec", {"host_id": host_id, "argv": ["id", "-un"]})
+            result = mcp.invoke("exec", {"host_id": host_id, "argv": ["id", "-un"]})
             assert result["stdout"].strip() == TEST_USER, result
 
         missing_passphrase = add(
@@ -377,7 +401,7 @@ def main() -> int:
             {"type": "private_key", "key_pem": encrypted_key_pem},
         )
         assert_error_code(
-            mcp.call("host_connect", {"host_id": missing_passphrase}),
+            mcp.invoke("host_connect", {"host_id": missing_passphrase}),
             "private_key_passphrase_required",
         )
         wrong_passphrase = add(
@@ -391,7 +415,7 @@ def main() -> int:
             },
         )
         assert_error_code(
-            mcp.call("host_connect", {"host_id": wrong_passphrase}),
+            mcp.invoke("host_connect", {"host_id": wrong_passphrase}),
             "private_key_passphrase_invalid",
         )
         wrong_password = add(
@@ -401,7 +425,7 @@ def main() -> int:
             {"type": "password", "password": "intentionally-wrong"},
         )
         assert_error_code(
-            mcp.call("host_connect", {"host_id": wrong_password}), "auth_failed"
+            mcp.invoke("host_connect", {"host_id": wrong_password}), "auth_failed"
         )
         bad_jump_id = add(
             "e2e-bad-jump",
@@ -418,7 +442,7 @@ def main() -> int:
             ],
         )
         assert_error_code(
-            mcp.call("host_connect", {"host_id": bad_jump_id}), "jump_failed_at_hop"
+            mcp.invoke("host_connect", {"host_id": bad_jump_id}), "jump_failed_at_hop"
         )
         bad_final_id = add(
             "e2e-bad-final",
@@ -428,7 +452,7 @@ def main() -> int:
             [jump],
         )
         assert_error_code(
-            mcp.call("host_connect", {"host_id": bad_final_id}), "auth_failed"
+            mcp.invoke("host_connect", {"host_id": bad_final_id}), "auth_failed"
         )
 
         source = work / "source.bin"
@@ -436,7 +460,7 @@ def main() -> int:
         write_large_binary(source, large_file_mib * 1024 * 1024)
         source_sha = sha256(source)
         started = time.monotonic()
-        upload = mcp.call(
+        upload = mcp.invoke(
             "sftp_upload_file",
             {
                 "host_id": key_id,
@@ -449,7 +473,7 @@ def main() -> int:
         assert upload["bytes"] == source.stat().st_size
         assert upload["sha256"] == source_sha and upload["verified"] is True
         assert_error_code(
-            mcp.call(
+            mcp.invoke(
                 "sftp_upload_file",
                 {
                     "host_id": key_id,
@@ -463,7 +487,7 @@ def main() -> int:
         download_bytes = 0
         if not skip_large_download:
             started = time.monotonic()
-            downloaded = mcp.call(
+            downloaded = mcp.invoke(
                 "sftp_download_file",
                 {
                     "host_id": key_id,
@@ -479,7 +503,7 @@ def main() -> int:
         replacement = work / "replacement.bin"
         write_large_binary(replacement, 1024 * 1024 + 17)
         replacement_sha = sha256(replacement)
-        overwritten = mcp.call(
+        overwritten = mcp.invoke(
             "sftp_upload_file",
             {
                 "host_id": key_id,
@@ -491,7 +515,7 @@ def main() -> int:
         assert overwritten["sha256"] == replacement_sha
         if skip_large_download:
             started = time.monotonic()
-            downloaded = mcp.call(
+            downloaded = mcp.invoke(
                 "sftp_download_file",
                 {
                     "host_id": key_id,
@@ -504,7 +528,7 @@ def main() -> int:
             assert downloaded["sha256"] == replacement_sha
             assert downloaded["verified"] is True
             assert sha256(download) == replacement_sha
-        remote_hash = mcp.call(
+        remote_hash = mcp.invoke(
             "exec",
             {
                 "host_id": key_id,
@@ -518,7 +542,7 @@ def main() -> int:
 
         failed_local = work / "downloads" / "bad-chunk.bin"
         assert_error_code(
-            mcp.call(
+            mcp.invoke(
                 "sftp_download_file",
                 {
                     "host_id": key_id,
@@ -532,7 +556,7 @@ def main() -> int:
         assert not failed_local.exists()
         assert not list(failed_local.parent.glob("*.part"))
         assert_error_code(
-            mcp.call(
+            mcp.invoke(
                 "sftp_upload_file",
                 {
                     "host_id": key_id,
@@ -543,7 +567,7 @@ def main() -> int:
             ),
             "bad_request",
         )
-        remnants = mcp.call(
+        remnants = mcp.invoke(
             "exec",
             {
                 "host_id": key_id,
@@ -552,14 +576,14 @@ def main() -> int:
         )
         assert remnants["stdout"].strip() == "", remnants
 
-        assert mcp.call("host_connect", {"host_id": tofu_id})["status"] == "connected"
-        assert mcp.call("host_disconnect", {"host_id": tofu_id})["status"] == "disconnected"
+        assert mcp.invoke("host_connect", {"host_id": tofu_id})["status"] == "connected"
+        assert mcp.invoke("host_disconnect", {"host_id": tofu_id})["status"] == "disconnected"
         run(ssh_base + [f"{remote_script} rotate"])
         assert_error_code(
-            mcp.call("host_connect", {"host_id": tofu_id}), "host_key_mismatch"
+            mcp.invoke("host_connect", {"host_id": tofu_id}), "host_key_mismatch"
         )
 
-        host_list_text = json.dumps(mcp.call("host_list", {}))
+        host_list_text = json.dumps(mcp.invoke("host_list", {}))
         for secret in [test_password, key_passphrase, encrypted_key_pem, bootstrap_key_pem]:
             assert secret not in host_list_text
         tools_text = json.dumps(mcp.rpc("tools/list"))

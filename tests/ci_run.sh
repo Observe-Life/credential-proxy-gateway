@@ -81,4 +81,7 @@ PY
 export CREDENTIAL_VAULT_IMPORT_FILE=/tmp/ci-legacy-import.json
 start_daemon
 
+# 阻断-1 防再生自检：baseline JSON 必须与 guides.rs 常量机械再生结果逐条一致。
+python3 scripts/gen_ssh_descriptions_baseline.py --check
+
 python3 tests/ci_integration.py "$BASE"

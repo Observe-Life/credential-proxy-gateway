@@ -8,6 +8,16 @@ import json, os, sys, time, urllib.request, urllib.error
 BASE = os.environ.get("BASE", "http://127.0.0.1:7600")
 MP = os.environ.get("MP", "deliver-test-master-pw")
 
+# v2 退场集合（与 src/mcp/guides.rs TOOL_FAMILY_DESC 一致）：这些旧名在 tools/list
+# 已退出，调用一律走 Mcp.invoke → gateway_invoke{tool, params}（评审重要-4 改口）。
+RETIRED_TOOLS = {
+    "host_list", "host_add", "host_update", "host_remove", "host_connect",
+    "host_disconnect", "exec", "session_open", "session_open_root", "session_list",
+    "session_send_text", "session_send_key", "session_screen", "session_read",
+    "session_resize", "session_close", "sftp_list", "sftp_get", "sftp_get_base64",
+    "sftp_put", "sftp_put_base64", "sftp_download_file", "sftp_upload_file",
+}
+
 def require_env(name):
     value = os.environ.get(name)
     if not value:
@@ -68,6 +78,15 @@ class Mcp:
         except Exception:
             return env.get("result", env)
 
+    def invoke(self, tool, params):
+        """v2 改口（评审重要-4）：远程操作族 23 项一律经 gateway_invoke{tool, params}。
+        成功载荷包在 {"result": ...} 一层，这里解开，旧断言口径不变。"""
+        assert tool in RETIRED_TOOLS, f"{tool} is not a remote-family tool name"
+        data = self.call("gateway_invoke", {"tool": tool, "params": params})
+        if isinstance(data, dict) and list(data.keys()) == ["result"]:
+            return data["result"]
+        return data
+
 def main():
     print("===== 1. 状态 / vault =====")
     print("  status:", http("/api/status"))
@@ -93,49 +112,55 @@ def main():
 
     m = Mcp(); ok(f"MCP 会话 ({m.sid[:8]})")
 
+    print("===== 4b. 兼容性负向断言：旧名直调必须被拒并指路 =====")
+    rej = m.call("host_list", {})
+    rej_text = json.dumps(rej, ensure_ascii=False)
+    (ok("旧名 host_list 直调被拒并指路") if "_error" in rej and "该工具已收进 gateway_invoke" in rej_text
+     else bad(f"旧名直调未被拒或缺指路: {rej_text[:200]}"))
+
     print("===== 5. exec argv(自动转义) =====")
-    r = m.call("exec", {"host_id": id1, "argv": {"argv": ["uname","-a"]}})
+    r = m.invoke("exec", {"host_id": id1, "argv": ["uname","-a"]})
     ok("exec argv (uname)") if "Linux" in r.get("stdout","") else bad(f"exec argv: {r}")
 
     print("===== 6. exec raw + 退出码 =====")
-    r = m.call("exec", {"host_id": id1, "raw": {"raw": "echo hi-机器1 && hostname && exit 7"}})
+    r = m.invoke("exec", {"host_id": id1, "raw": "echo hi-机器1 && hostname && exit 7"})
     ok("exec raw 输出") if "hi-机器1" in r.get("stdout","") else bad(f"exec raw: {r}")
     ok("退出码捕获(7)") if r.get("exit_code")==7 else bad(f"退出码: {r.get('exit_code')}")
 
     print("===== 7. exec script(SFTP 上传执行) =====")
-    r = m.call("exec", {"host_id": id2, "script": {"script": "#!/bin/bash\nfor i in 1 2 3; do echo line$i; done"}})
+    r = m.invoke("exec", {"host_id": id2, "script": "#!/bin/bash\nfor i in 1 2 3; do echo line$i; done"})
     ok("exec script 多行") if r.get("stdout","").count("line")==3 else bad(f"exec script: {r}")
 
     print("===== 8. 注入防护(argv 元字符当字面量) =====")
-    r = m.call("exec", {"host_id": id1, "argv": {"argv": ["echo", "$(id); rm -rf /tmp/x"]}})
+    r = m.invoke("exec", {"host_id": id1, "argv": ["echo", "$(id); rm -rf /tmp/x"]})
     out = r.get("stdout","")
     ok("argv 防注入(元字符未执行)") if "$(id)" in out and "uid=" not in out else bad(f"防注入: {r}")
 
     print("===== 9. PTY 交互 =====")
-    info = m.call("session_open", {"host_id": id2, "rows":24, "cols":80})
+    info = m.invoke("session_open", {"host_id": id2, "rows":24, "cols":80})
     sess = info.get("session_id")
     ok(f"PTY 打开 ({sess[:8] if sess else '?'})") if sess else bad(f"PTY 打开: {info}")
     if sess:
         time.sleep(1)
-        m.call("session_send_text", {"session_id": sess, "text": "echo PTY_OK_MARKER"})
-        m.call("session_send_key", {"session_id": sess, "key": "enter"})
+        m.invoke("session_send_text", {"session_id": sess, "text": "echo PTY_OK_MARKER"})
+        m.invoke("session_send_key", {"session_id": sess, "key": "enter"})
         time.sleep(1.5)
-        scr = m.call("session_screen", {"session_id": sess})
+        scr = m.invoke("session_screen", {"session_id": sess})
         rows = scr.get("screen", []) if isinstance(scr, dict) else []
         joined = "\n".join(rows) if rows else json.dumps(scr, ensure_ascii=False)
         ok("PTY 屏幕快照含回显") if "PTY_OK_MARKER" in joined else bad(f"PTY 屏幕: {joined[:200]}")
-        m.call("session_close", {"session_id": sess}); ok("PTY 关闭")
+        m.invoke("session_close", {"session_id": sess}); ok("PTY 关闭")
 
     print("===== 10. SFTP 往返(含中文) =====")
     stamp = f"deliver-{int(time.time())}"
     content = f"内容验证-{stamp}-✓"
-    m.call("sftp_put", {"host_id": id1, "path": f"/tmp/{stamp}.txt", "content": content})
-    ls = m.call("sftp_list", {"host_id": id1, "path": "/tmp"})
+    m.invoke("sftp_put", {"host_id": id1, "path": f"/tmp/{stamp}.txt", "content": content})
+    ls = m.invoke("sftp_list", {"host_id": id1, "path": "/tmp"})
     names = [e.get("name","") for e in ls.get("entries",[])] if isinstance(ls,dict) else []
     ok("SFTP 上传+列目录") if any(stamp in n for n in names) else bad(f"SFTP 列目录: {names[:5]}")
-    g = m.call("sftp_get", {"host_id": id1, "path": f"/tmp/{stamp}.txt"})
+    g = m.invoke("sftp_get", {"host_id": id1, "path": f"/tmp/{stamp}.txt"})
     ok("SFTP 下载内容一致(中文)") if g.get("content")==content else bad(f"SFTP 下载: {g}")
-    m.call("exec", {"host_id": id1, "argv": {"argv": ["rm","-f",f"/tmp/{stamp}.txt"]}})
+    m.invoke("exec", {"host_id": id1, "argv": ["rm","-f",f"/tmp/{stamp}.txt"]})
 
     print("===== 11. reveal 主密码门禁 =====")
     rv = http(f"/api/hosts/{id1}/reveal", {"master_password": MP})

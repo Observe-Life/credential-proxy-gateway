@@ -169,6 +169,15 @@ RESIDENT_TOOLS = {
     "gateway_remove_card", "gateway_request", "gateway_run", "gateway_call_mcp",
 }
 
+# M1 形状尺的反向断言标记（设计 §五.1，主代理 4048622 措辞：常驻各项的参数形状
+# 不得含远程族的嵌套结构，以退场字段名为标记；卡片管理类入口按自身卡片字段形态为准）。
+# 全部取自 23 项远程操作族的入参 schema 字段，且均不出现在 8 项薄入口自身 schema 里。
+RETIRED_SCHEMA_FIELD_MARKERS = [
+    "jump_hosts", "credential_fields", "key_pem", "become_root", "prompt_timeout_ms",
+    "answers", "host_id", "session_id", "max_entries", "content_base64",
+    "chunk_size_bytes", "verify_sha256", "create_parent_dirs", "local_path", "remote_path",
+]
+
 GUIDE_FAMILIES = {
     "ssh": ["host_list", "host_add", "host_update", "host_remove", "host_connect",
             "host_disconnect", "exec"],
@@ -208,13 +217,19 @@ def t_vault_and_grant():
 
 def t_tools_list_whitelist():
     """M1（任务书改动 2/5）：tools/list 只含白名单 8 项薄入口；
-    23 项远程操作名任何一项出现在清单即判不过。"""
+    23 项远程操作名任何一项出现在清单即判不过；常驻各项 schema 不得含
+    远程族退场字段名（M1 形状尺，第二轮评审重要-2）。"""
     tools = MCP.list_tools()
     names = {t["name"] for t in tools}
     assert names == RESIDENT_TOOLS, \
         f"resident set must be exactly the 8-item whitelist: diff={names ^ RESIDENT_TOOLS}"
     for name in SSH_FAMILY_TOOLS:
         assert name not in names, f"retired tool {name} must not be listed"
+    for t in tools:
+        schema_text = json.dumps(t.get("inputSchema", {}), ensure_ascii=False)
+        for marker in RETIRED_SCHEMA_FIELD_MARKERS:
+            assert marker not in schema_text, \
+                f"resident tool {t['name']} schema carries retired field marker {marker}"
 
 
 def t_invoke_host_list_empty():
@@ -357,13 +372,40 @@ def t_old_name_direct_call_rejected():
 
 
 def t_invoke_unknown_tool():
-    """改动 1：gateway_invoke 未知 tool 名报错附三族目录并提示先查 card_guide。"""
+    """改动 1 + 第二轮评审重要-1：gateway_invoke 未知 tool 名报错附三族目录、
+    当前名单（卡行+能力行）并提示先查 card_guide。"""
     r = MCP.call("gateway_invoke", {"tool": "exec2", "params": {}})
     msg = err_msg(r)
     assert msg, f"expected failure, got: {r}"
     assert "不认识工具名：'exec2'" in msg, msg[:300]
     for marker in ["host_list", "session_open", "sftp_list", "card_guide"]:
         assert marker in msg, f"directory missing {marker}: {msg[:300]}"
+    # 当前名单段：此前注册过的卡名与尾部能力行都要出现（评审重要-1）
+    assert "CI Fixture Card" in msg, f"roster must be attached: {msg[:300]}"
+    assert CAPABILITY_LINES[0] in msg, f"capability lines must be attached: {msg[:300]}"
+    assert ROSTER_HEADER in msg, f"roster header must be attached: {msg[:300]}"
+    # 两段结构：三族目录在前、当前名单在后
+    assert msg.index("host_list") < msg.index(ROSTER_HEADER), \
+        "directory must precede the roster"
+
+
+def t_invoke_missing_tool_field_two_part():
+    """第二轮评审重要-1：gateway_invoke 漏传 tool 字段（rmcp 进 handler 前反序列化
+    失败，handler 拿不到 tool 名）同样两段兜底——第一段框架原错误，第二段
+    三族目录+当前名单（设计 3.4）。"""
+    r = MCP.call("gateway_invoke", {"params": {}})
+    msg = err_msg(r)
+    assert msg, f"expected failure, got: {r}"
+    # 第二段：三族目录 + 当前名单
+    for marker in ["host_list", "session_open", "sftp_list", "card_guide"]:
+        assert marker in msg, f"directory missing {marker}: {msg[:300]}"
+    assert "CI Fixture Card" in msg, f"roster must be attached: {msg[:300]}"
+    assert CAPABILITY_LINES[0] in msg, f"capability lines must be attached: {msg[:300]}"
+    # 必须走框架拒参路径，不是未知 tool 名路径
+    assert "不认识工具名" not in msg, f"wrong path: {msg[:300]}"
+    # 两段结构：框架原错误为第一段（分隔符之前非空），目录名单为第二段
+    sep = msg.find("—— gateway_invoke 用法 ——")
+    assert sep > 0, f"framework error must be kept as the first part: {msg[:300]}"
 
 
 def t_invoke_missing_params_two_part():
@@ -539,8 +581,15 @@ def t_decoupling_invariance_200_cards():
     for b in before:
         a = next(t for t in after if t["name"] == b["name"])
         if b["name"] == "gateway_request":
-            # ② 只有名单行增长；工具对象其余字段（inputSchema、name 等）不变
-            assert a.get("description") != b.get("description"), "roster must grow"
+            # ② 只有名单行增长：a 的描述必须是 b 描述的原样前缀（基础描述一字不变），
+            # 且键集合不变、a 不得多出新字段——第二轮评审重要-3 补前缀不变断言。
+            a_desc = a.get("description", "")
+            b_desc = b.get("description", "")
+            assert a_desc != b_desc, "roster must grow"
+            assert a_desc.startswith(b_desc), \
+                "gateway_request base description must be unchanged (only the roster tail may grow)"
+            assert set(a.keys()) == set(b.keys()), \
+                f"gateway_request key set changed: {set(a.keys()) ^ set(b.keys())}"
             for field in b:
                 if field != "description":
                     assert a.get(field) == b.get(field), f"gateway_request field {field} changed"
@@ -584,6 +633,7 @@ def main():
         ("改动3 旧名直调被拒附族手册", t_old_name_direct_call_rejected),
         ("改动1 invoke 未知 tool 附三族目录", t_invoke_unknown_tool),
         ("改动1 invoke 缺参两段回执", t_invoke_missing_params_two_part),
+        ("重要1 invoke 缺 tool 字段两段兜底", t_invoke_missing_tool_field_two_part),
         ("item5 手册含全量描述原文（golden）", t_guides_keep_full_original_text),
         ("item6 宽度超限拒绝与边界放行", t_width_limits_reject),
         ("item6 存量超宽截断显示与存储不动", t_legacy_overlong_truncated_in_roster_stored_intact),
